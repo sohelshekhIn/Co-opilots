@@ -36,7 +36,6 @@ CHOICES = {
     "theme": ("system", "light", "dark"),
     "text": ("default", "large", "larger"),
     "hide": (True, False),
-    "pinned": (True, False),
     "glance": ("first", "collapse", "stay", "off"),
     "suggestions": (True, False),
     "notify": (True, False),
@@ -45,7 +44,7 @@ CHOICES = {
     "home_mode": ("off", "drive", "train"),
     "go_line": commute.LINES,
 }
-DEFAULTS = {"theme": "system", "text": "default", "hide": True, "pinned": False, "glance": "collapse", "suggestions": True,
+DEFAULTS = {"theme": "system", "text": "default", "hide": True, "glance": "collapse", "suggestions": True,
             "notify": False, "workday_end": 17, "refresh": 5, "accent": "#3c6e71",
             "home_mode": "off", "home_address": "", "go_line": "Kitchener", "go_stop": ""}
 
@@ -68,9 +67,6 @@ def clean_settings(raw):
             out[key] = got
         else:
             out[key] = value
-    # A pinned window must remain visible while the assistant is working.
-    if out["pinned"]:
-        out["hide"] = False
     return out
 
 
@@ -215,7 +211,7 @@ def describe(action):
         "click": "Clicking", "double_click": "Clicking", "right_click": "Clicking", "drag": "Dragging",
         "open_url": "Opening a web page", "open_path": "Opening a folder", "look": "Checking the screen",
         "inspect": f"Checking {action.get('topic', 'this PC')}", "account": "Reading your work account",
-        "shell": "Running a read-only check",
+        "shell": "Running a read-only check", "run": "Running a command in the background",
         "ado": "Working in Azure DevOps", "list_dir": "Looking through files", "read_file": "Reading a file",
         "write_file": "Saving a file", "read_clipboard": "Reading the clipboard",
     }
@@ -523,8 +519,6 @@ class App:
             save_settings(self.settings)
         except OSError as exc:
             self._dev_log(f"Error: settings not saved: {exc}")
-        if old.get("pinned") != self.settings["pinned"]:
-            self._set_pinned(self.settings["pinned"])
         watched = ("workday_end", "glance", "refresh", "home_mode", "home_address", "go_line", "go_stop")
         if tuple(old[k] for k in watched) != tuple(self.settings[k] for k in watched):
             self._glance_force = True
@@ -578,7 +572,7 @@ class App:
         threading.Thread(target=_flags, daemon=True).start()
         # #endregion
         self._brand_icon()
-        self._set_pinned(self.settings["pinned"])
+        self._unpin()
         try:
             from webview.dom import DOMEventHandler
             self.window.dom.document.events.drop += DOMEventHandler(self._on_drop, True, True)
@@ -718,21 +712,11 @@ class App:
             user32.SendMessageW(hwnd, 0x80, 0, small)
             self._icon_small = small
 
-    def _set_pinned(self, pinned):
-        """Keep the main window above other apps without activating it."""
+    def _unpin(self):
+        """Clear always-on-top left over from an older version, so other apps can come in front."""
         hwnd = self._hwnd()
         if hwnd:
-            insert_after = ctypes.c_void_p(-1 if pinned else -2)  # HWND_TOPMOST / HWND_NOTOPMOST
-            ctypes.windll.user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0013)
-
-    def _show_without_focus(self):
-        """Raise above other windows without taking focus, so an app that is still opening keeps it."""
-        hwnd = self._hwnd()
-        if hwnd:
-            user32 = ctypes.windll.user32
-            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0013)  # HWND_TOPMOST, no move/size/activate
-            if not self.settings["pinned"]:
-                user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, 0x0013)
+            ctypes.windll.user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, 0x0013)  # HWND_NOTOPMOST
 
     def _hwnd(self):
         return ctypes.windll.user32.FindWindowW(None, APP_NAME)
@@ -807,7 +791,6 @@ class App:
                 self._bring_back()
         elif kind == "reveal":
             self._bring_back()
-            self._show_without_focus()
         elif kind == "hands_on":
             self._paint = False
             self._hands_on = True

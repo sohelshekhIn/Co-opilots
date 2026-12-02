@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 import desktop
 
 CHAT_URL = "https://m365.cloud.microsoft/chat"
-PREFERRED_MODEL = "GPT (OpenAI)"
+PREFERRED_MODEL = "Quick response"
 CHAT_HOSTS = {"copilot.cloud.microsoft", "m365.cloud.microsoft"}
 LOGIN_HOSTS = {
     "login.microsoftonline.com",
@@ -304,6 +304,7 @@ class CopilotChat:
         if mirror_wanted is None:
             self.mirror_wanted.set()
         self._mirrored_at = 0.0
+        self.attach_seconds = 0.0
         self._playwright = None
         self.context = None
         self.page = None
@@ -369,11 +370,7 @@ class CopilotChat:
         self._wait_until_ready()
         self._new_chat()
         self._go_temporary()
-        self.status("Selecting GPT model")
-        if not self._select_model():
-            # The account may not offer this model, or the menu label may have changed.
-            # Same as a new chat: keep whatever is selected and still open.
-            self.log(f"Could not verify {PREFERRED_MODEL}; keeping the current model")
+        self._select_model()
         self._wait_until_ready(timeout=60)
         self._hide()
 
@@ -424,13 +421,15 @@ class CopilotChat:
         self._check_stop()
         self._wait_until_ready()
         before = self._extract()
+        attach_started = time.time()
         if jpeg is not None:
             self._attach(jpeg)
         for path in images:
             self._attach_path(path)
+        self.attach_seconds = time.time() - attach_started
         self._insert_text(text)
         deadline = time.time() + 20
-        while not self._posted():
+        while not self._posted(before):
             self._check_stop()
             if time.time() > deadline:
                 raise RuntimeError("Copilot did not accept the message")
@@ -438,15 +437,17 @@ class CopilotChat:
                 self._press_enter()
             for _ in range(8):
                 time.sleep(0.25)
-                if self._posted():
+                if self._posted(before):
                     break
         return self._wait_reply(before, text, ready, on_text)
 
-    def _posted(self):
-        """An empty composer means the message went out."""
+    def _posted(self, before):
+        """An empty composer, or a changed transcript, means the message went out."""
         try:
             composer = self._composer()
-            return composer is not None and not composer.inner_text().strip()
+            if composer is not None and not composer.inner_text().strip():
+                return True
+            return self._extract() != before
         except Exception:
             return False
 
@@ -706,64 +707,34 @@ class CopilotChat:
             self.log("Temporary chat unavailable; using a normal chat")
 
     def _select_model(self):
-        """Choose the requested Copilot UI model if this account exposes it."""
+        """Pick Copilot's fastest response mode when the account offers a model menu. Otherwise stay on Auto."""
         page = self._page()
-        target = re.compile(r"^GPT\s+OpenAI$", _NAME)
+        target = re.compile(r"quick\s+response", _NAME)
         try:
-            label = self._model_label()
-            if re.search(r"GPT[- ]?5\.6\s*Sol", label, _NAME):
-                self.log(f"Copilot model already selected: {label}")
+            if target.search(self._model_label()):
                 return True
-            # The current model is usually a button showing Auto.
-            current = page.get_by_role("button", name=re.compile(r"Auto.*Model Selector|^Auto$|model selector", _NAME))
+            current = page.get_by_role("button", name=re.compile(r"model selector|^Auto$", _NAME))
             if not current.count():
-                self.log(f"Model selector unavailable; Copilot remains on its default (wanted {PREFERRED_MODEL})")
-                return False
-            current.first.click(timeout=3000)
-            try:
-                page.get_by_text(re.compile(r"GPT\s+OpenAI", _NAME)).first.wait_for(state="visible", timeout=5000)
-            except Exception:
-                pass
-            choice = page.get_by_role("menuitem", name=target)
-            if not choice.count():
-                choice = page.get_by_role("option", name=target)
-            if not choice.count():
-                choice = page.get_by_role("button", name=target)
-            if not choice.count():
-                choice = page.get_by_text(target, exact=False)
-            if not choice.count():
-                labels = page.evaluate("""() => [...document.querySelectorAll('[role], button, [data-testid]')]
-                    .filter(e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0)
-                    .map(e => (e.getAttribute('aria-label') || e.innerText || '').trim())
-                    .filter(x => /auto|gpt|quick|response|model/i.test(x) && x.length < 250)
-                    .slice(0, 25)""")
-                self.log(f"Visible Copilot model labels: {labels}")
-                self.log(f"{PREFERRED_MODEL} is not offered in this Copilot chat; leaving the current model unchanged")
-                page.keyboard.press("Escape")
-                return False
-            choice.last.click(timeout=3000)
-            page.wait_for_timeout(300)
-            submenu = page.evaluate("""() => [...document.querySelectorAll('[role=menuitem], [role=option], [role=radio], button')]
-                .filter(e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0)
-                .map(e => (e.getAttribute('aria-label') || e.innerText || '').trim())
-                .filter(x => /gpt|openai|quick response|think deeper|auto/i.test(x) && x.length < 150)
-                .slice(0, 20)""")
-            self.log(f"Model choices after GPT click: {submenu}")
-            exact_gpt = page.get_by_role("option", name=re.compile(r"GPT[- ]?5\.6.*Sol", _NAME))
-            if not exact_gpt.count():
-                exact_gpt = page.get_by_role("menuitem", name=re.compile(r"GPT[- ]?5\.6.*Sol", _NAME))
-            if not exact_gpt.count():
-                exact_gpt = page.get_by_text(re.compile(r"GPT[- ]?5\.6.*Sol", _NAME))
-            if exact_gpt.count():
-                exact_gpt.first.click(timeout=3000)
-                page.wait_for_timeout(300)
-            label = self._model_label()
-            if re.search(r"GPT[- ]?5\.6\s*Sol", label, _NAME):
-                self.log(f"Selected Copilot model: {PREFERRED_MODEL}; selector now reads {label!r}")
+                self.log("No model menu in this Copilot; staying on its default")
                 return True
-            else:
-                self.log(f"Clicked {PREFERRED_MODEL}, but selector reads {label!r}; selection not verified")
-                return False
+            current.first.click(timeout=2000)
+            choice = None
+            for _ in range(6):
+                for loc in (page.get_by_role("menuitemradio", name=target), page.get_by_role("menuitem", name=target),
+                            page.get_by_role("option", name=target), page.get_by_text(target)):
+                    if loc.count():
+                        choice = loc
+                        break
+                if choice is not None:
+                    break
+                page.wait_for_timeout(250)
+            if choice is None:
+                self.log(f"{PREFERRED_MODEL} is not offered; staying on the current model")
+                page.keyboard.press("Escape")
+                return True
+            choice.first.click(timeout=2000)
+            self.log(f"Selected {PREFERRED_MODEL}")
+            return True
         except Exception as exc:
             self.log(f"Could not select {PREFERRED_MODEL}: {exc}")
             try:

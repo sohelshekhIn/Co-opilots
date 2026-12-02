@@ -13,6 +13,10 @@ import pygetwindow
 _LIMIT = 3000
 # ponytail: one JSON line per task, read back whole; fine for thousands of tasks. Upgrade path is trimming old lines.
 HISTORY = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "CoPilotComputerUse" / "history.jsonl"
+SHORTCUTS = HISTORY.with_name("shortcuts.jsonl")
+# Screen positions change between runs, and these only observe; neither is worth replaying.
+_NOT_SHORTCUT = {"click", "double_click", "right_click", "move", "drag", "scroll", "look", "focus_info", "say", "ask",
+                 "done"}
 
 _NOW = r"""
 "Time: $((Get-Date).ToString('dddd yyyy-MM-dd HH:mm'))"
@@ -59,6 +63,52 @@ def recent_history(count):
         answer = " ".join(entry.get("answer", "").split())
         out.append(f"- {entry.get('at')}: {entry.get('task')} -> {answer[:300]}")
     return "\n".join(out)
+
+
+def _words(text):
+    return {w for w in re.findall(r"[a-z0-9]{3,}", str(text or "").lower())}
+
+
+def record_shortcut(task, steps):
+    steps = [s for s in steps if s.get("action") not in _NOT_SHORTCUT][:12]
+    if not steps:
+        return
+    try:
+        SHORTCUTS.parent.mkdir(parents=True, exist_ok=True)
+        with SHORTCUTS.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"task": task[:300], "steps": steps}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def find_shortcuts(task, n=2):
+    """Newest saved shortcuts for a similar task.
+
+    ponytail: word-overlap match; upgrade to embeddings if it picks wrong shortcuts.
+    """
+    wanted = _words(task)
+    if not wanted:
+        return []
+    try:
+        lines = SHORTCUTS.read_text(encoding="utf-8").splitlines()[-500:]
+    except OSError:
+        return []
+    found, seen = [], set()
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        words = _words(entry.get("task"))
+        key = entry.get("task", "").lower()
+        if not words or key in seen:
+            continue
+        if len(wanted & words) / len(wanted | words) >= 0.5:
+            seen.add(key)
+            found.append(entry)
+            if len(found) >= n:
+                break
+    return found
 
 
 def _front_windows(count=3):
@@ -342,6 +392,25 @@ def diagnose(command, shell, admin, stop):
     return _clip(f"{shell}: {command}\n{(out or '').strip() or '(no output)'}")
 
 
+def run(command, shell, stop):
+    """One hidden command in the user's own account. safety.review decides whether it may run."""
+    import tempfile
+    shell = "cmd" if str(shell).lower() == "cmd" else "powershell"
+    if stop is not None and stop.is_set():
+        return "Stopped."
+    argv = (["powershell", "-NoProfile", "-NonInteractive", "-Command", command] if shell == "powershell"
+            else ["cmd", "/d", "/c", command])
+    # A file, not a pipe: an app the command starts can keep a pipe open and hang the read.
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        note = _wait(proc, stop, 60)
+        out.seek(0)
+        text = out.read().decode("utf-8", errors="replace").strip()
+    status = note or ("" if proc.returncode == 0 else f"exit code {proc.returncode}")
+    return _clip(f"{shell}: {command}\n{text or '(no output)'}" + (f"\n{status}" if status else ""))
+
+
 def _wait(proc, stop, seconds):
     """None when it finished. A short reason when Stop or the clock won."""
     deadline = time.time() + seconds
@@ -455,9 +524,30 @@ def _check_history():
         HISTORY = real
 
 
+def _check_shortcuts():
+    global SHORTCUTS
+    import tempfile
+    real, SHORTCUTS = SHORTCUTS, Path(tempfile.mkdtemp()) / "shortcuts.jsonl"
+    try:
+        assert find_shortcuts("open notepad") == []
+        record_shortcut("Write a short poem in Notepad", [
+            {"action": "open_app", "name": "Notepad"}, {"action": "click", "x": 5, "y": 5},
+            {"action": "type", "text": "roses"}, {"action": "done", "summary": "ok"}])
+        record_shortcut("Check disk space", [{"action": "inspect", "topic": "disks"}])
+        record_shortcut("Only looked", [{"action": "look"}])
+        hit = find_shortcuts("write a poem in notepad")
+        assert len(hit) == 1 and hit[0]["task"].startswith("Write a short poem"), hit
+        assert [s["action"] for s in hit[0]["steps"]] == ["open_app", "type"], hit
+        assert find_shortcuts("book a desk for friday") == []
+        assert "Only looked" not in SHORTCUTS.read_text(encoding="utf-8")
+    finally:
+        SHORTCUTS = real
+
+
 if __name__ == "__main__":
     _check_diagnose()
     _check_history()
+    _check_shortcuts()
     for name in ("system", "disks", "windows"):
         out = collect(name)
         assert out and "unknown" not in out, (name, out)

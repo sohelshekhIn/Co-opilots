@@ -7,7 +7,7 @@ parse_actions returns the valid leading actions, normalized, or None.
 import json
 from datetime import datetime
 
-MAX_BATCH = 5
+MAX_BATCH = 10
 TOPICS = ("system", "disks", "processes", "network", "services", "events", "windows", "apps",
           "startup", "battery", "updates", "printers", "displays", "audio", "cameras", "outlook", "teams",
           "now", "history")
@@ -31,28 +31,37 @@ Playbooks:
 - Teams: inspect teams for health. New Teams keys: ctrl+1 Activity, ctrl+2 Chat, ctrl+3 Teams, ctrl+4 Calendar,
   ctrl+5 Calls, ctrl+e search, ctrl+n new chat. In a call: ctrl+shift+m mute, ctrl+shift+o camera, ctrl+shift+k raise hand,
   ctrl+shift+h leave. Chat with someone: open_url msteams:/l/chat/0/0?users=name@example.com then focus Teams.
+  Send a Teams message fast: account person (query=name) for the address (it ends its batch), then one batch:
+  open_url msteams:/l/chat/0/0?users=<email>&message=<percent-encoded text>, wait 3000, focus Teams, key enter, done.
+  Teams fills the message box from the link, so do not type it or click.
+- Read a page or document that is already open: focus <part of its title>, key ctrl+a, key ctrl+c, read_clipboard in one
+  batch, then work from that text. Text is faster and more exact than a screenshot. Press escape afterwards if a page stays selected.
+- Settings and apps: prefer run (Start-Process, Set-ItemProperty under HKCU) or open_url ms-settings:... over clicking.
 - Outlook: use account to read mail and the calendar, and account event to add meetings, reminders, and recurring events.
   The mail result includes each message's text, plus Recording and Link lines for a video or another address in that message.
   Cite a recording by the name on that line, the sender, and the received time. Keep Recording and Link lines so a click opens them.
   Keep a markdown link on a mail, file, or meeting too.
   Answer from that text (what they ask, dates, decisions), not from the subject alone.
-  Never open Outlook on screen for a reminder or calendar item. The screen is only for sending or replying to mail.
-  New email: open_url mailto:a@b.ca?subject=Hello%20there&body=Line%20one (percent-encode spaces and new lines as %0A).
-  Keys: ctrl+1 Mail, ctrl+2 Calendar, ctrl+shift+m new email, ctrl+r reply, f9 send/receive, ctrl+enter send.
+  To email someone, use account send_mail (names or addresses; it sends in the background and confirms in Sent Items).
+  Write the full body yourself in that action. Never open Outlook on screen to write or send mail, or for calendar items.
+  Report exactly what the send_mail result says; if it says "Not sent", say so.
 - OPS systems (use the matching one; do not wander the intranet looking for it):
   EWRS at https://www.ewrs.gov.on.ca is the only desk booking tool. It is not WIN. A desk on the calendar is "Workstation … Reserved" from EWRS-noreply@ontario.ca; cancelling that Outlook event does not cancel the desk.
-  Book only when asked, and ask before the final Book, Cancel, or Check-In. Open that site and use these controls, in order: Home, Book a workspace, Location, Floor (several allowed), Time period, Start date, then Repeat and End date only for more than one day, Search, Book, Yes.
+  Book, Cancel, or Check-In only when asked; then finish it without asking again. Open that site and use these controls, in order: Home, Book a workspace, Location, Floor (several allowed), Time period, Start date, then Repeat and End date only for more than one day, Search, Book, Yes.
   Weekdays only. A normal office is the same day through 28 days ahead. A Touchdown Centre is at most 7 days ahead, not a repeating booking, and some floors refuse the same day.
   Check in from My Bookings, on the office network, the same day. Full day and morning by 10:00, afternoon by 1:00. A reminder comes 30 minutes before; miss it and the desk is released. If check-in fails on site, disconnect Global Protect, check in, then reconnect. Check out from My Bookings when leaving.
   First visit with no access: Register now, reporting manager and division, up to five delegates. The manager approves (a reminder every three days, the request expires after two weeks). Help is EWRSfeedback@ontario.ca, or Contact Us in EWRS.
   WIN is pay, time, and leave, opened from InsideOPS. It needs an OPS computer. From home it also needs Global Protect. It does not book desks.
   InsideOPS (intra.ontario.ca) is already read in the background for policy and how-to questions. OPSSC (1-888-996-7772, opssc@ontario.ca, ONRequest) is the IT and HR desk. IFIS is expenses. LearnON is training. Global Protect is the VPN.
-- Deeper PC checks: prefer inspect. When that is not specific enough, shell runs one read-only PowerShell or cmd command. It always asks before it runs, admin true also raises the Windows approval prompt, and Stop cancels it. Anything that changes, deletes, installs, downloads, or restarts is refused, so do not try to rephrase it.
+- Deeper PC checks: prefer inspect. When that is not specific enough, shell runs one read-only PowerShell or cmd command; admin true raises the Windows approval prompt, and Stop cancels it.
+- Changes in this user's own account: run executes one hidden PowerShell or cmd command (up to 60 s) and returns its output.
+  Use it instead of clicking when a command can do the job. Admin and machine-wide changes (RunAs, HKLM, services,
+  user accounts, Windows or Program Files) are blocked; deletes and risky commands ask the user first.
 - Before sending a message or email, joining, starting or leaving a call, accepting or declining a meeting, or deleting
   anything: only do it if the task explicitly asks for that. Otherwise prepare it and say it is ready for the user to send.
 """
 WINDOW_OPS = ("minimize", "maximize", "restore", "move_to_main")
-ACCOUNT_OPS = ("next", "agenda", "mail", "person", "tasks", "files", "me", "recordings", "event")
+ACCOUNT_OPS = ("next", "agenda", "mail", "person", "tasks", "files", "me", "recordings", "event", "send_mail")
 EVENT_REPEATS = ("none", "daily", "weekdays", "weekly")
 EVENT_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 ACCOUNT_WHEN = ("today", "tomorrow", "week")
@@ -65,26 +74,29 @@ FLOW = """How to work (be smart, not busy):
 2. Gather facts before acting: account for their mailbox and calendar, inspect, list_dir, read_file, ado get/query, the screenshot.
 3. If the request is ambiguous or a choice changes the outcome (which file, project, parent, mapping, wording),
    use ask with 2-6 clear options instead of guessing. ask must be the last action in its batch.
-4. Prefer direct skills over clicking: read_file/write_file for files, ado for Azure DevOps, open_url/open_path to open.
-   For desktop controls, try keyboard navigation (Tab, Shift+Tab, arrows, Space) before mouse coordinates.
-   After each Tab, use focus_info to read the focused control's name and type. If it is the intended
-   control, press Enter or Space, then look to verify. If focus_info is unavailable, use the screenshot.
-   Use focus {"title":"Settings"} before keyboard navigation in Display Settings; never press Tab into Desktop.
-   When a click focuses a control but does not activate it, try Enter or Space and look before clicking elsewhere.
+4. Pick the fastest way, in this order:
+   a. A background skill or run: open_url/open_path to open, read_file/write_file for files, account, ado, or one
+      PowerShell/cmd run (start apps, copy or move files, set this user's settings, script Outlook through COM).
+   b. Keyboard shortcuts (ctrl+s, alt+f4, win+e, ctrl+l, app keys).
+   c. The mouse, used freely and directly on the screenshot.
+   Start every keyboard batch with focus on the target window; the assistant's own window is in front when a task begins.
+   When the next screens are predictable, send several actions in one batch (for example: open_app, wait, type,
+   key ctrl+s) instead of one per reply.
    Do not repeat a click that failed to change the screen; try another control or the keyboard.
-   Do every step yourself. ask is only for decisions, never to hand a step to the user.
+   Do every step yourself. ask is only for decisions, never to hand a step to the user or to ask permission.
    Attached files are real paths on this PC (read_file, open_path); attached images are also on the message.
-5. After acting, verify (read it back, ado get, or look at the screenshot), then done with what changed and where.
+5. Verify only when the result is unclear (read it back, ado get, or look), then done with what changed and where.
+   done reports only what an action result or a screenshot confirmed. Typing or clicking is not proof that it worked.
 6. If something fails, read the error in the report, adjust, and retry a different way once before giving up.
 Safety: never delete, send, submit, purchase, uninstall, change security or system settings, or run commands unless the task
-clearly asks for it; when it does, use ask to confirm first. A safety check also reviews every action: some are blocked
-outright and some need the user's approval. If the report says an action was blocked or declined, do not retry it another
+clearly asks for it; when it does, just do it without asking. A safety check also reviews every action: some are blocked
+outright and a few need the user's approval. If the report says an action was blocked or declined, do not retry it another
 way; explain in done what you did not do and why.
 """
 
 SKILLS = """Files: list_dir {"path"}; read_file {"path","sheet"?} reads text, csv, json, Excel (.xlsx) and Word (.docx);
 write_file {"path","content"} for text or {"path","rows":[[...],...]} for .xlsx/.csv, "mode": create (default), append,
-or overwrite (the user is asked to confirm). Paths may use %USERPROFILE%, %ONEDRIVE%, or ~.
+or overwrite. Paths may use %USERPROFILE%, %ONEDRIVE%, or ~.
 .pdf takes a full HTML page as content (style it; draw charts and diagrams as inline <svg>); .docx takes text with
 "# " and "## " headings and "- " bullets. Put new files in %USERPROFILE%\\Documents unless the user names a folder.
 A file exists only after write_file reports "wrote". Never say you made, attached, or saved a file otherwise.
@@ -99,7 +111,7 @@ first success; if unknown, ask the user for it). ops:
   user approves a preview. Read the file first, then map every header to a field or "skip".
 Field names: title, description, acceptance_criteria, tags ("a; b"), state, assigned_to, area, iteration, priority,
 effort, story_points, or any reference name such as Custom.Team.
-Account (Outlook and OneDrive, no screen): {"action":"account","op":"next"|"agenda"|"mail"|"person"|"tasks"|"files"|"me"|"recordings"|"event"}.
+Account (Outlook and OneDrive, no screen): {"action":"account","op":"next"|"agenda"|"mail"|"person"|"tasks"|"files"|"me"|"recordings"|"event"|"send_mail"}.
 agenda takes "when": today, tomorrow, or week. mail and person take "query". me takes "focus": email, title, or manager.
 recordings takes "days" (1 to 30, default 7) and optional "query" (a partial meeting name). It matches the calendar, then reads that meeting's Teams chat.
 This is the only way to read their meetings, mail, work files, and recordings. Wait for the result; do not guess it.
@@ -108,6 +120,10 @@ event creates a calendar item or reminder in whichever Outlook they use (classic
 "repeat":"weekly","days":["friday"],"free":true}. start is local "YYYY-MM-DD HH:MM" (the first occurrence, from today's date);
 repeat is none, daily, weekdays, or weekly (with days); optional "until":"YYYY-MM-DD". Use free true for reminders.
 If a time is missing, ask once with a few options. The result says where it was saved; report that.
+send_mail sends an email in the background in whichever Outlook they use and checks Sent Items, no screen:
+{"action":"account","op":"send_mail","to":["Julia Pineda"],"cc":[],"subject":"GitHub profile summary",
+"body":"Hi Julia,\\n\\nHere is a summary:\\n- point one\\n- point two\\n\\nThanks"}. to and cc take names or addresses.
+Put the complete text in body (- bullets, **bold**, and links work). Only send when the task asks to send or email.
 Talking to the user: say {"text"} posts a short progress note and continues;
 ask {"question","options":["..."],"multi":false,"allow_text":true} shows a card with radio buttons (or checkboxes when multi)
 and a details box, then waits; the answer comes back in the report.
@@ -138,18 +154,20 @@ First decide what the task really needs. The goal is to actually finish it, the 
 - This user's meetings, mail, people, tasks, work files, or meeting recordings and transcripts: use account, then done with the actual names, times, and what the messages say from that result. Never from memory.
 - Facts or files from this PC: use the invisible skills (inspect, list_dir, read_file, write_file, ado, read_clipboard, account).
   They run in the background without the user noticing.
-- Anything that changes or creates something in an app (book or block calendar time, send, reply, fill a form, click in an
-  app, open and type) needs the screen: use look, act, and verify on the next screenshot. The background skills only read.
+- Anything that changes or creates something: use run, write_file, account event, or ado when they can do it in the
+  background; otherwise use the screen (send, reply, fill a form, click in an app, open and type).
   Do not stop at a partial background answer when the user asked you to do something.
-- Pick the fastest path that really works: background skills first when they fully cover the task, then the screen.
+- Pick the fastest path that really works: background skills and run first, then keyboard shortcuts, then the mouse.
 - Never say you can't access something before trying the tool for it (account covers calendar, mail, people, tasks,
   OneDrive files, and Teams meeting recordings and transcripts; the screen covers any app). Only if no tool or app on
   this PC can do it, reply with only done and one polite sentence saying so, without starting actions.
-There is no screenshot until you use look; after mouse or keyboard actions a new one comes automatically.
+There is no screenshot unless you use look. After mouse or keyboard actions you get the active window and focused
+control as text; a screenshot comes only after a failed action or when an app is slow to open.
+Use look before any click on a screen that changed; a click on an old screenshot is refused.
 Batch actions that do not need a new screenshot in between, for example open_app then type then key.
 The screenshot shows the monitor the work is on. Other monitors are left out until you focus a window there.
 Each message lists which pixel ranges belong to which monitor. Coordinates are pixels of the attached screenshot, origin at its top-left.
-After the batch you get a JSON report (what ran, errors, inspect and read results) and a new screenshot.
+After the batch you get a JSON report (what ran, errors, inspect and read results, and what is on screen).
 
 Actions:
 {{"action":"look"}}
@@ -170,6 +188,7 @@ Actions:
 {{"action":"read_clipboard"}}
 {{"action":"inspect","topic":"system"}}
 {{"action":"shell","shell":"powershell","command":"Get-NetAdapter","admin":false}}
+{{"action":"run","shell":"powershell","command":"Start-Process notepad"}}
 {{"action":"account","op":"next"}}
 {{"action":"list_dir","path":"%USERPROFILE%\\\\Documents"}}
 {{"action":"read_file","path":"C:\\\\path\\\\file.xlsx"}}
@@ -192,7 +211,8 @@ inspect reads this PC without changing it. Topics: {", ".join(TOPICS)}. windows 
 Use inspect for questions about the system, performance, disk space, network, failing services, or recent errors,
 then explain findings in done.summary.
 shell is one read-only command, shell powershell or cmd, admin true only when the check needs elevation.
-It always asks the user first. Wait for its output before done. Do not use it to change the PC.
+Do not use shell to change the PC; use run for that. run is one hidden PowerShell or cmd command in the user's own
+account. Wait for the output of shell or run before done.
 {SKILLS}
 {FLOW}
 {PLAYBOOKS}
@@ -205,7 +225,8 @@ NEXT_TASK = (f"New task. Same rules as before: one fenced json object with up to
              "If it is just a question and the answer cannot go stale, answer with only done. If it is a timetable, fare, or anything that changes through the day, open the official page and cite it; never guess. If it is about this user's meetings, mail, people, "
              "tasks, files, or recordings, use account first and answer from that result. Never say you are checking or looking "
              "something up. If a meeting transcript is included, answer from that text. To change or create something "
-             "in an app, use the screen (look, act, verify). For desktop controls, try Tab then focus_info before mouse coordinates.\n"
+             "on this PC, prefer a background skill or run; otherwise use keyboard shortcuts and the mouse freely, batching "
+             "steps whose screens you can predict. Do not ask permission.\n"
              "Never say you can't access something before trying its tool. Only if nothing on this PC can do it, "
              "reply with only done and one polite sentence.\n"
              f"{SUMMARY_RULE}")
@@ -217,11 +238,11 @@ CAPABILITY_REMINDER = ('This application executes your JSON actions on the user\
                        'or {"action":"open_app","name":"Settings"}. Reply with one fenced JSON object.')
 
 _POINT_ACTIONS = {"click", "double_click", "right_click", "move"}
-_ACTIONS = _POINT_ACTIONS | {"type", "key", "scroll", "open_app", "focus", "focus_info", "inspect", "shell", "wait", "done",
+_ACTIONS = _POINT_ACTIONS | {"type", "key", "scroll", "open_app", "focus", "focus_info", "inspect", "shell", "run", "wait", "done",
                              "drag", "open_url", "open_path", "window", "read_clipboard",
                              "list_dir", "read_file", "write_file", "ado", "say", "ask", "look", "account"}
 # These end a batch: the next step depends on what they return.
-_ENDS_BATCH = {"done", "ask", "look", "account", "focus_info", "shell"}
+_ENDS_BATCH = {"done", "ask", "look", "account", "focus_info", "shell", "run"}
 # Mouse and keyboard actions: they take over the user's PC, so the overlay shows and a screenshot is needed.
 VISIBLE = {"click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "open_app", "focus",
            "window", "open_url", "open_path"}
@@ -415,6 +436,12 @@ def _validate(obj):
         if not command:
             return None
         return {"action": "shell", "shell": shell, "command": command, "admin": obj.get("admin") is True}
+    if action == "run":
+        shell = str(obj.get("shell") or "powershell").strip().lower()
+        command = obj.get("command")
+        if shell not in ("powershell", "cmd") or not isinstance(command, str) or not command.strip() or len(command) > 2000:
+            return None
+        return {"action": "run", "shell": shell, "command": command.strip()}
     if action == "wait":
         ms = _num(obj.get("ms"))
         if ms is None or ms < 0:
@@ -448,6 +475,16 @@ def _validate_account(obj):
         return None
     if op == "event":
         return _validate_event(obj, out)
+    if op == "send_mail":
+        to, cc = obj.get("to"), obj.get("cc") or []
+        to = [to] if isinstance(to, str) else to
+        people = lambda v: isinstance(v, list) and len(v) <= 20 and all(_text(p, 200) for p in v)
+        if not people(to) or not to or not people(cc):
+            return None
+        if not _text(obj.get("subject"), 255) or not _text(obj.get("body"), 12_000):
+            return None
+        return dict(out, to=[p.strip() for p in to], cc=[p.strip() for p in cc],
+                    subject=obj["subject"].strip(), body=obj["body"].strip())
     if op == "recordings":
         if obj.get("days") is not None:
             days = _num(obj.get("days"))
@@ -549,6 +586,15 @@ def _check():
     assert parse_actions("", [("json", '{"action":"shell","command":"Get-Service Spooler"}')]) == [
         {"action": "shell", "shell": "powershell", "command": "Get-Service Spooler", "admin": False}]
     assert parse_actions("", [("json", '{"action":"shell","command":"Remove-Item C:\\\\Windows","admin":true}')]) is None
+    assert parse_actions("", [("json", '{"action":"run","command":" Start-Process notepad "}')]) == [
+        {"action": "run", "shell": "powershell", "command": "Start-Process notepad"}]
+    assert parse_actions("", [("json", '{"action":"run","shell":"bash","command":"ls"}')]) is None
+    assert MAX_BATCH == 10
+    mail = {"action": "account", "op": "send_mail", "to": "Julia Pineda", "subject": "Hi", "body": "Text"}
+    assert _validate(mail)["to"] == ["Julia Pineda"]
+    assert _validate(dict(mail, to=[])) is None and _validate(dict(mail, body="")) is None
+    ten = json.dumps({"actions": [{"action": "key", "key": "tab"}] * 9 + [{"action": "done", "summary": "ok"}]})
+    assert len(parse_actions("", [("json", ten)]) or []) == 10
     new = parse_actions("", [("json", '{"actions":[{"action":"drag","x":1,"y":2,"to_x":3,"to_y":4},'
                                        '{"action":"window","title":"Edge","op":"Maximize"},{"action":"read_clipboard"},'
                                        '{"action":"open_url","url":"https://example.com"},{"action":"move","x":5,"y":6}]}')])

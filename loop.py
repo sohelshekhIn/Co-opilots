@@ -1,4 +1,4 @@
-"""One Copilot session for the app's lifetime. Each reply is a batch of up to 5 actions; up to 40 rounds per task."""
+"""One Copilot session for the app's lifetime. Each reply is a batch of up to 10 actions; up to 40 rounds per task."""
 
 import json
 import queue
@@ -48,11 +48,50 @@ _REFUSE = re.compile(
     r"do not have (?:access|the ability))",
     re.I,
 )
+# A mailbox denial buried mid-paragraph. The opening check above misses "I couldn't locate… I don't have access to your mailbox".
+_MAIL_DENIAL = re.compile(
+    r"(?:don[’']?t|do not|can[’']?t|cannot|couldn[’']?t|unable to|not able to)\s+"
+    r"(?:have\s+)?(?:access|the ability|read|search|check|see|open)\b.{0,60}\b"
+    r"(?:mailbox|inbox|e-?mails?|mail|teams messages)",
+    re.I | re.S,
+)
+# "shared with me" and "check the mails" need the inbox on the first prompt. A bare mention of "email" does not.
+_MAIL_TASK = re.compile(
+    r"\bshared with me\b"
+    r"|\bin (?:my |the )?(?:e-?mail|inbox|mailbox)\b"
+    r"|\b(?:check|read|search|open) (?:my |the )?(?:e-?mails?|mails?|inbox|messages)\b",
+    re.I,
+)
+_NOT_QUERY = {
+    "me", "my", "the", "a", "an", "him", "her", "them", "someone", "somebody", "it", "this", "that",
+    "link", "links", "document", "documents", "file", "files", "email", "emails", "mail", "message",
+    "messages", "recording", "recordings", "deck", "item", "items", "one", "doc", "url", "devops", "pbi", "pbis",
+}
+# A done that claims a change. Screen work alone does not prove it, so it gets one look first.
+_CLAIM = re.compile(r"\b(sent|emailed|messaged|posted|replied|created|saved|booked|submitted|scheduled|added|"
+                    r"updated|filled|shared|forwarded)\b", re.I)
+_CHECK = ("Before done, check this screenshot: is the task really finished (sent, not a draft; saved; booked; "
+          "the text actually there)? If not, finish it now, preferably with a background skill such as account "
+          "send_mail or run. Report only what you can see or what a result confirmed.")
+# Actions whose own result proves the change happened.
+_PROOF = {"run", "write_file", "ado"}
+
+
+def _unproven(summary, ran):
+    """True when done claims a change that only screen actions could have made."""
+    screen = any(a["action"] in protocol.VISIBLE for a in ran)
+    proven = any(a["action"] in _PROOF or (a["action"] == "account" and a.get("op") in ("send_mail", "event"))
+                 for a in ran)
+    return screen and not proven and bool(_CLAIM.search(summary or ""))
+
+
 _NUDGE = ("You refused without trying a tool. account reads calendar, mail, people, tasks, OneDrive files, and Teams "
           "meeting recordings and transcripts (op recordings, query = meeting name or person). The screen (look, then "
           "mouse and keyboard) can use any app on this PC. Try the right one now. Only if none can do it, reply with "
           "done and one polite sentence.")
-_VERIFY = "Look at this screenshot and confirm the task really worked before done. If it did not, fix it."
+_MAIL_READY = ("The mailbox was read for you. The messages are in this report. "
+               "Reply with done and the answer from that result, including the links. "
+               "Do not say you lack access to mail or Teams.")
 
 
 class Memory:
@@ -81,7 +120,8 @@ class Memory:
         if not action:
             return
         slim = {key: action[key] for key in ("op", "when", "query", "focus") if action.get(key)}
-        if slim.get("op"):
+        # A follow-up may repeat the last read, never a send or a new event.
+        if slim.get("op") and slim["op"] not in ("send_mail", "event"):
             self.last_account = slim
 
     def clear(self):
@@ -113,7 +153,8 @@ class Tools:
         self.allowed = set()
         self.retried = False
         self.nudged = False
-        self.verified = False
+        self.checked = False
+        self.prefetched_mail = None
         self.open_links = []
         self.memory = Memory()
 
@@ -149,7 +190,7 @@ class Tools:
 
 def session(tasks, log, status, stop, on_ready, on_idle, mirror=None, mirror_wanted=None, answer=None,
             say=None, ask=None, hands_on=None, on_end=None, on_files=None, reveal=None, web_ask=None, stream=None):
-    """Take questions immediately. Open the Copilot browser on the first question that needs it."""
+    """Prepare the Copilot browser at start. If that fails, open it on the first question that needs it."""
     facts = {}
     threading.Thread(target=lambda: facts.setdefault("system", sysinfo.collect("system")), daemon=True).start()
     chat = copilot_chat.CopilotChat(status, log, stop, mirror, mirror_wanted)
@@ -158,7 +199,7 @@ def session(tasks, log, status, stop, on_ready, on_idle, mirror=None, mirror_wan
     opened = False
 
     def ensure_chat():
-        """The Copilot browser is the slow part of startup. Open it on the first question that needs it."""
+        """Open the Copilot browser if startup prep did not already do it."""
         nonlocal opened
         if opened:
             return
@@ -167,11 +208,19 @@ def session(tasks, log, status, stop, on_ready, on_idle, mirror=None, mirror_wan
         opened = True
 
     try:
-        status("Ready")
-        on_ready()
         # ponytail: one chat for every task; the instruction goes in once. New chat clears memory
         # and opens a fresh browser thread, which sends the instruction again.
         instructed = False
+        try:
+            ensure_chat()
+            _prime(chat, facts, stop, log, status)
+            instructed = True
+        except copilot_chat.Stopped:
+            raise
+        except Exception as exc:
+            log(f"Chat prep failed, will retry on first prompt: {exc}")
+        status("Ready")
+        on_ready()
         while True:
             if web_ask is not None:
                 try:
@@ -203,9 +252,11 @@ def session(tasks, log, status, stop, on_ready, on_idle, mirror=None, mirror_wan
                     status("New chat")
                     chat._new_chat()
                     chat._go_temporary()
-                    status("Selecting GPT model")
-                    if not chat._select_model():
-                        log(f"Could not verify {copilot_chat.PREFERRED_MODEL}; keeping the current model")
+                    chat._select_model()
+                    _prime(chat, facts, stop, log, status)
+                    instructed = True
+                except copilot_chat.Stopped:
+                    stop.clear()
                 except Exception as exc:
                     log(f"New chat: {exc}")
                 status("Ready")
@@ -214,7 +265,7 @@ def session(tasks, log, status, stop, on_ready, on_idle, mirror=None, mirror_wan
             stop.clear()
             files.touched.clear()
             tools.allowed.clear()
-            tools.retried = tools.nudged = tools.verified = False
+            tools.retried = tools.nudged = tools.checked = False
             started = time.time()
             outcome = {"answer": "Not finished"}
 
@@ -292,8 +343,68 @@ def _account_needs_browser(found):
     return False
 
 
+def _mail_task(task):
+    return bool(_MAIL_TASK.search(task or ""))
+
+
+def _mail_query(task):
+    """The person in 'Nabeel shared', when that word is a name. Otherwise the unread inbox."""
+    found = re.search(r"\b([A-Za-z][\w.'-]{1,40})\s+shared\b", " ".join(str(task or "").split()))
+    if found and found.group(1).lower() not in _NOT_QUERY:
+        return found.group(1)
+    return ""
+
+
+def _take_back(text, task, tried, nudged, fetched=False):
+    """'mail' when this ask needs the inbox and nothing was read, 'nudge' for any other opening refusal, else None.
+
+    `tried` is any tool, including a progress note. `fetched` means the mailbox was actually read.
+    A plan-then-done batch must still open the inbox.
+    """
+    if nudged or not (text or "").strip():
+        return None
+    if not fetched and (_mail_task(task) or _MAIL_DENIAL.search(text or "")):
+        return "mail"
+    if not tried and _REFUSE.search(text or ""):
+        return "nudge"
+    return None
+
+
+def _read_mail(task, chat):
+    action = {"op": "mail"}
+    query = _mail_query(task)
+    if query:
+        action["query"] = query
+    browser = _account_needs_browser(action)
+    try:
+        text = account.run(action, chat if browser else None)
+    except Exception as exc:
+        return f"I couldn't read that from your account.\n{exc}"
+    if not browser and str(text).startswith("Classic Outlook isn't running") and chat is not None:
+        try:
+            text = account.run(action, chat)
+        except Exception as exc:
+            return f"I couldn't read that from your account.\n{exc}"
+    return text
+
+
+def _steer(kind, task, chat, tools, log):
+    """One recovery before the user has to ask again. Mail is read here; other refusals get the existing nudge."""
+    tools.nudged = True
+    if kind != "mail":
+        log("Refused without trying a tool. Nudging once.")
+        return {"ran": [], "ok": False, "error": _NUDGE, "results": []}
+    log("Reading your mail before answering.")
+    output = _read_mail(task, chat)
+    tools.prefetched_mail = output
+    _keep_open_links(tools, output)
+    return {"ran": [{"action": "account", "op": "mail"}], "ok": True, "error": None, "note": _MAIL_READY,
+            "results": [{"topic": "account", "output": output or ""}]}
+
+
 def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, attached=(), ensure_chat=None, stream=None):
     tools.open_links = []
+    tools.prefetched_mail = None
     prior = tools.memory.turns[-1][1] if tools.memory.turns and tools.memory.turns[-1][0] == "assistant" else ""
     listed, images = _attached_text(list(attached))
 
@@ -359,48 +470,61 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
     need_chat()
     report = None
     shot = None          # last screenshot Copilot saw; clicks are mapped against it
-    want_shot = False    # set by look, or after mouse/keyboard actions
+    want_shot = False    # set by look, a failed screen action, or a slow app
+    shot_stale = False   # the screen changed since that screenshot, so its coordinates are not safe
+    acted = False        # a mouse or keyboard action ran in the last round
+    acted_at = None      # when the last round's actions started, for the timing line
     hands_on = False
     tried = False        # any tool ran in this task; a refusal before that gets one nudge
-    keyboard_navigation = 0
     last_mouse_target = None
     keyboard_window = None
-    display_target = re.search(r"monitor\s*(\d+)", task, re.I)
-    display_focus = None
     shot_title = ""
+    steps = []           # actions that ran in earlier rounds; saved as a shortcut when the task finishes
     for round_no in range(1, MAX_ROUNDS + 1):
         if stop.is_set():
             raise copilot_chat.Stopped()
         status(f"Step {round_no}")
+        ran_s = time.time() - acted_at if acted_at else 0.0
         jpeg = None
         if want_shot:
             shot = desktop.screenshot(desktop.screens_for(task, shot_title))
             jpeg = shot.jpeg
             seen = desktop.shot_caption(shot)
+            shot_stale = False
+        elif acted:
+            seen = desktop.focused_control() + ". No screenshot attached; use look before any click."
         else:
             seen = "No screenshot attached (use look if you need to see the screen)."
-        want_shot = False
+        want_shot = acted = False
         if report is None:
-            head = protocol.NEXT_TASK if instructed else protocol.INSTRUCTION
-            known = ""
             if not instructed:
-                system = _facts_text(facts, stop)
-                known = f"\nThis PC:\n{system}\n" if system else ""
-                past = sysinfo.recent_history(5)
-                known += f"\nRecent Co-opilot tasks (oldest first; inspect history for more):\n{past}\n" if past else ""
+                _prime(chat, facts, stop, log, status)
+                instructed = True
+            head = protocol.NEXT_TASK
             transcript = meetings.for_question(task, tools.memory.last_account)
-            mode = ("\nFor desktop tasks, try Tab, Shift+Tab, arrows, and Enter before mouse coordinates. "
-                    "After each Tab, use focus_info. If a click doesn't work, try another control or the keyboard. "
-                    "Do every step yourself; use ask only for a decision, never to hand a step to the user.\n")
+            shortcuts = sysinfo.find_shortcuts(task)
+            if shortcuts:
+                log(f"Using {len(shortcuts)} saved shortcut(s) from earlier tasks")
+                transcript += ("\nSteps that worked for a similar task before (reuse them in one batch if they fit; "
+                               "check the result):\n" + "\n".join(
+                                   f"- {s['task']}: {json.dumps(s['steps'], ensure_ascii=False)}" for s in shortcuts) + "\n")
+            mode = ("\nPrefer a background skill or run over the screen. On screen, use keyboard shortcuts and the mouse "
+                    "freely, and batch steps whose screens you can predict. If a click doesn't work, try another control. "
+                    "Do every step yourself; use ask only for a decision, never to hand a step to the user or for permission.\n")
             now = time.strftime("%A, %Y-%m-%d %H:%M")
-            text = f"{head}{known}\n{tools.memory.block()}{transcript}{mode}Now: {now}\nTask:\n{task}\n{listed}{seen}"
+            # The task leads, so a message cut at Copilot's length limit still carries it.
+            text = (f"Task:\n{task}\n{listed}\n{head}\n{tools.memory.block()}{transcript}{mode}Now: {now}\n"
+                    f"Task (again):\n{task}\n{seen}")
         else:
             report["screen"] = seen
             report["task"] = task[:300]
             report["reply_with"] = "only the fenced json actions for the next step of the task; do not describe the screenshot"
             text = _fit(report)
         log(f"Step {round_no}: sending{' with screenshot' if jpeg else ''}")
+        sent_at = time.time()
         reply = chat.send(text, jpeg, ready=_complete, images=images if round_no == 1 else ())
+        log(f"Step {round_no}: Copilot replied in {time.time() - sent_at:.1f}s "
+            f"(attach {chat.attach_seconds:.1f}s; previous actions {ran_s:.1f}s)")
         _log_reply(log, reply)
         actions = protocol.parse_actions(reply.text, reply.code_blocks)
         if actions is None:
@@ -409,10 +533,12 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
             # Mid-task, Copilot sometimes describes the screenshot instead of acting; that is not an answer.
             first_reply = report is None and jpeg is None and not tried
             prose = user_reply(reply.text) if first_reply else None
-            if prose and _REFUSE.search(prose) and not tools.nudged:
-                tools.nudged = True
-                log("Refused without trying a tool. Nudging once.")
-                report = {"ran": [], "ok": False, "error": _NUDGE, "results": []}
+            kind = _take_back(prose, task, tried, tools.nudged) if prose else None
+            if kind:
+                if kind == "mail":
+                    status("Reading your account")
+                report = _steer(kind, task, chat, tools, log)
+                tried = tried or kind == "mail"
                 continue
             if prose:
                 answer(prose)
@@ -425,31 +551,43 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
             actions = protocol.parse_actions(reply.text, reply.code_blocks)
             if actions is None:
                 log("No action after the reminder.")
-                if first_reply:
-                    answer(user_reply(reply.text) or user_reply(first) or _CANT)
+                final = user_reply(reply.text) or user_reply(first) or ""
+                kind = _take_back(final, task, tried, tools.nudged) if first_reply else None
+                if kind:
+                    if kind == "mail":
+                        status("Reading your account")
+                    report = _steer(kind, task, chat, tools, log)
+                    tried = tried or kind == "mail"
+                    continue
+                if tools.prefetched_mail:
+                    answer(tools.prefetched_mail)
+                elif first_reply:
+                    answer(final or _CANT)
                 else:
                     answer("I got stuck partway through that and stopped. Nothing else was done; try asking again.")
                 status("Done")
                 return
+        if report:
+            steps.extend(report.get("ran") or [])
         report = {"ran": [], "ok": True, "error": None, "results": []}
-        acted = False    # a mouse or keyboard action ran in this batch
+        acted_at = time.time()
         for action in actions:
             if stop.is_set():
                 raise copilot_chat.Stopped()
             log("Action: " + json.dumps(action))
             if action["action"] == "done":
                 summary = action["summary"] or "Done."
-                if _REFUSE.search(summary) and not tried and not report["ran"] and not tools.nudged:
-                    tools.nudged = True
-                    report.update(ok=False, error=_NUDGE)
-                    log("Refused without trying a tool. Nudging once.")
-                    break
-                if acted and not tools.verified:
-                    # ponytail: one extra round per screen task, so "typed it" is checked against the screen.
-                    tools.verified = True
-                    want_shot = True
-                    report["note"] = _VERIFY
-                    log("Checking the screen before done")
+                if tools.prefetched_mail and _MAIL_DENIAL.search(summary):
+                    answer(_with_open_links(tools.prefetched_mail, tools))
+                    status("Done")
+                    return
+                fetched = bool(tools.prefetched_mail) or any(item.get("topic") == "account" for item in report["results"])
+                kind = _take_back(summary, task, tried or bool(report["ran"]), tools.nudged, fetched)
+                if kind:
+                    if kind == "mail":
+                        status("Reading your account")
+                    report = _steer(kind, task, chat, tools, log)
+                    tried = tried or kind == "mail"
                     break
                 if account.status_only(summary):
                     fetched = any(item.get("topic") in ("account", "inspect") for item in report["results"])
@@ -470,6 +608,13 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
                         ))
                         log("Rejected a status-only answer")
                         break
+                if not tools.checked and _unproven(summary, steps + report["ran"]):
+                    tools.checked = True
+                    want_shot = True
+                    report["note"] = _CHECK
+                    log("Checking the screen before accepting that it was done")
+                    break
+                sysinfo.record_shortcut(task, steps + report["ran"])
                 answer(_with_open_links(summary, tools))
                 status("Done")
                 return
@@ -478,20 +623,6 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
                 report["ran"].append(action)
                 tried = True
                 continue
-            if action["action"] in _NEEDS_COORDS and keyboard_navigation < 2:
-                report.update(ok=False, error=(
-                    "Keyboard navigation is required before mouse coordinates. Use key Tab or Shift+Tab "
-                    "and Enter or Space, then focus_info. Mouse actions are available after two keyboard steps."
-                ))
-                log("Blocked mouse action: keyboard navigation has not been tried")
-                break
-            if action["action"] in _NEEDS_COORDS and display_target and display_focus and display_focus != display_target.group(1):
-                report.update(ok=False, error=(
-                    f"Keyboard focus is on Display {display_focus}; the requested target is Display {display_target.group(1)}. "
-                    "Use Tab or Shift+Tab, call focus_info, then press Enter on the target."
-                ))
-                log("Blocked mouse action while the target display is reachable by keyboard")
-                break
             if action["action"] in _NEEDS_COORDS and shot is not None:
                 target = desktop._screen_xy(action["x"], action["y"], shot)
                 if last_mouse_target and abs(target[0] - last_mouse_target[0]) < 24 and abs(target[1] - last_mouse_target[1]) < 24:
@@ -508,13 +639,14 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
                 log(f"Declined: {verdict[2].splitlines()[0]}")
                 break
             visible = action["action"] in protocol.VISIBLE
-            if visible and shot is None and action["action"] in _NEEDS_COORDS:
-                report.update(ok=False, error=f"{action['action']} needs coordinates from a screenshot; use look first.")
+            needs_look = _needs_look(action, shot, shot_stale)
+            if needs_look:
+                report.update(ok=False, error=needs_look + " A fresh screenshot is attached to this report.")
+                log("Blocked a click on an old screenshot; sending a fresh one")
+                want_shot = True
                 break
             if visible:
-                want_shot = True
-                if action["action"] == "key" and action["key"] in ("tab", "shift+tab", "enter", "space", "up", "down", "left", "right"):
-                    keyboard_navigation += 1
+                shot_stale = acted = True
                 if action["action"] in _NEEDS_COORDS and shot is not None:
                     last_mouse_target = desktop._screen_xy(action["x"], action["y"], shot)
                 if not hands_on:
@@ -524,8 +656,6 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
             try:
                 if action["action"] == "focus_info":
                     output = desktop.focused_control()
-                    focused_display = re.search(r"focused:\s*ListItem\s+Display\s+(\d+)", output, re.I)
-                    display_focus = focused_display.group(1) if focused_display else display_focus
                     report["results"].append({"topic": "focus_info", "output": output})
                     log(output)
                 elif action["action"] == "inspect":
@@ -536,6 +666,10 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
                     output = sysinfo.diagnose(action["command"], action["shell"], action.get("admin"), stop)
                     report["results"].append({"topic": "shell", "output": output})
                     log(f"shell: {output.splitlines()[0][:160]}")
+                elif action["action"] == "run":
+                    output = sysinfo.run(action["command"], action["shell"], stop)
+                    report["results"].append({"topic": "run", "output": output})
+                    log(f"run: {output.splitlines()[0][:160]}")
                 elif action["action"] in _SKILLS:
                     status(f"Step {round_no}: {action['action']}")
                     output = _skill(action, tools)
@@ -559,6 +693,7 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
 
                     output = desktop.run(action, shot, on_slow)
                     if slow:
+                        want_shot = True
                         status(f"Step {round_no}")
                         tools.hands_on()  # the app is in front now: hide the assistant again before the next step
                     if action["action"] == "open_url" and str(action.get("url", "")).startswith("ms-settings:"):
@@ -573,12 +708,12 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
                     time.sleep(_SETTLE)
                 report["ran"].append(action)
                 tried = True
-                acted = acted or visible
             except pyautogui.FailSafeException:
                 raise
             except Exception as exc:
                 report.update(ok=False, error=f"{action['action']}: {exc}")
                 log(f"Action failed: {exc}")
+                want_shot = want_shot or visible
                 break
     log("Round cap reached")
     answer("I wasn't able to finish that. Ask for a smaller step and I'll try again.")
@@ -587,6 +722,17 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
 
 _SKILLS = {"list_dir", "read_file", "write_file", "ado", "say", "ask", "account"}
 _NEEDS_COORDS = {"click", "double_click", "right_click", "move", "drag", "scroll"}
+
+
+def _needs_look(action, shot, stale):
+    """Why a coordinate action may not run on the screenshot Copilot has, or None."""
+    if action["action"] not in _NEEDS_COORDS:
+        return None
+    if shot is None:
+        return f"{action['action']} needs coordinates from a screenshot."
+    if stale:
+        return f"The screen changed since the last screenshot, so {action['action']} was not run."
+    return None
 
 
 def _ewrs(task):
@@ -630,8 +776,6 @@ def _skill(action, tools):
         return files.read_file(action["path"], action.get("sheet"))
     if kind == "write_file":
         target = files.resolve(action["path"])
-        if action["mode"] == "overwrite" and target.exists() and not tools.confirm(f"Overwrite {target}?"):
-            return "The user declined to overwrite the file. Nothing was written."
         return files.write_file(target, action.get("content"), action.get("rows"), action["mode"])
     if kind == "ado":
         if action["op"] == "import_excel":
@@ -641,6 +785,39 @@ def _skill(action, tools):
             action = dict(action, rows=rows)
         return tools.ado.run(action)
     raise ValueError(f"unknown skill: {kind}")
+
+
+# Copilot cuts a longer message off. Leave room for the note on each part.
+_PART_CHARS = 12_000
+
+
+def _chunks(text, size=_PART_CHARS):
+    parts, current = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > size:
+            parts += [current] if current else []
+            parts.append(line[:size])
+            current, line = "", line[size:]
+        if current and len(current) + len(line) > size:
+            parts.append(current)
+            current = ""
+        current += line
+    return parts + ([current] if current else [])
+
+
+def _prime(chat, facts, stop, log, status):
+    """Send the standing instructions before any task, in parts that fit Copilot's message limit."""
+    status("Preparing chat")
+    system = _facts_text(facts, stop)
+    past = sysinfo.recent_history(5)
+    text = (protocol.INSTRUCTION + (f"\nThis PC:\n{system}\n" if system else "")
+            + (f"\nRecent Co-opilot tasks (oldest first; inspect history for more):\n{past}\n" if past else ""))
+    parts = _chunks(text)
+    for number, part in enumerate(parts, 1):
+        note = (f"Setup message {number} of {len(parts)}: standing instructions for the tasks I send next. "
+                "Do not act yet and do not summarise them; reply only OK.\n\n")
+        chat.send(note + part, ready=lambda reply: bool(reply.text.strip()))
+    log(f"Instructions sent in {len(parts)} part(s)")
 
 
 def _facts_text(facts, stop):
@@ -718,6 +895,18 @@ def _complete(reply):
 
 
 def _check():
+    typed = [{"action": "open_app", "name": "Outlook"}, {"action": "type", "text": "Hi"}]
+    assert _unproven("The summary was sent to Julia.", typed)
+    assert not _unproven("Your next meeting is at 3.", typed)
+    assert not _unproven("Sent to Julia.", typed + [{"action": "account", "op": "send_mail"}])
+    assert not _unproven("Sent to Julia.", [{"action": "account", "op": "mail"}])
+    parts = _chunks(protocol.INSTRUCTION)
+    assert len(parts) >= 2 and all(len(p) <= _PART_CHARS for p in parts) and "".join(parts) == protocol.INSTRUCTION
+    assert _chunks("a" * 25, 10) == ["a" * 10, "a" * 10, "a" * 5] and _chunks("") == []
+    click = {"action": "click", "x": 1, "y": 1}
+    assert _needs_look(click, None, False) and _needs_look(click, object(), True)
+    assert _needs_look(click, object(), False) is None
+    assert _needs_look({"action": "key", "key": "enter"}, None, True) is None
     mem = Memory()
     assert mem.block() == ""
     mem.add("user", "whens my next meeting")
@@ -734,6 +923,22 @@ def _check():
     assert _REFUSE.search("I can’t access your meeting transcripts from the information available in this chat.")
     assert _REFUSE.search("Sorry, I don't have access to your calendar.")
     assert not _REFUSE.search("Your PC cannot reach the VPN because the adapter is disabled.")
+    missed = ("I couldn't locate a prior conversation containing Nabeel. "
+              "The only relevant information available in the visible history is a SharePoint link. "
+              "If the DevOps link was shared in email or Teams, I don't have access to your mailbox or Teams messages in this chat.")
+    ask = "Can you find me the Devops link Nabeel shared with me for PBIs on Phase 2 Mandate Review"
+    assert not _REFUSE.search(missed)
+    assert _MAIL_DENIAL.search(missed) and _mail_task(ask)
+    assert _mail_query(ask) == "Nabeel"
+    assert _take_back(missed, ask, False, False) == "mail"
+    assert _take_back(missed, ask, True, False) == "mail"
+    assert _take_back(missed, ask, True, False, True) is None
+    assert _take_back("Sorry, I don't have access to your calendar.", "what's my next meeting", False, False) == "nudge"
+    assert _take_back("I can't book a flight from here.", "book a flight", False, False) == "nudge"
+    assert _take_back("Your PC cannot reach the VPN because the adapter is disabled.", "why is vpn down", False, False) is None
+    assert not _mail_task("how do I write a professional email")
+    assert _mail_task("Check the mails") and _mail_query("Check the mails") == ""
+    assert _take_back("Sure, I looked.", "Check the mails", False, False) == "mail"
     assert _facts_text({"system": "PC"}, type("S", (), {"is_set": lambda self: False})()) == "PC"
     assert _local_open("what time is it", lambda *_: None, lambda *_: None, lambda *_: None) is False
     assert _ewrs("book a desk for tomorrow") and not _ewrs("what's my next meeting")

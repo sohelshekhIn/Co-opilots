@@ -619,12 +619,19 @@ def _screen_xy(x, y, shot):
     return sx, sy
 
 
+def _not_own_window(what):
+    """The assistant may still be minimising itself; give it a moment, then refuse."""
+    for _ in range(10):
+        if not own_console():
+            return
+        time.sleep(0.1)
+    raise ValueError(f"Co-opilot's own window is in front, not the app, so nothing was {what}. Use focus first.")
+
+
 def _type_text(text):
-    if own_console():
-        raise ValueError("Co-opilot's own window is in front, not the app, so nothing was typed")
+    _not_own_window("typed")
     _ready_to_type()
-    if own_console():
-        raise ValueError("Co-opilot's own window is in front, not the app, so nothing was typed")
+    _not_own_window("typed")
     # Key-by-key typing drops letters in busy apps (Notepad lost characters after commas and
     # line breaks). Paste arrives whole. Tabs stay real Tab presses so form fields still advance.
     for index, part in enumerate(text.replace("\r\n", "\n").split("\t")):
@@ -779,6 +786,8 @@ def _ready_to_type():
 
 
 def _press(combo):
+    # Escape in the assistant's own window is its Stop shortcut, so no key may land there.
+    _not_own_window("pressed")
     if str(combo).strip().lower() != "escape":
         _ready_to_type()
     parts = [_map_key(part) for part in str(combo).split("+")]
@@ -815,6 +824,28 @@ def _scroll(action, shot):
         raise ValueError(f"rejected scroll direction: {direction}")
 
 
+def _check_own_window_keys():
+    """A key must never reach the assistant's own window: Escape there is its Stop shortcut."""
+    global own_console, _ready_to_type
+    real = own_console, _ready_to_type, pyautogui.press, time.sleep
+    pressed = []
+    try:
+        _ready_to_type, pyautogui.press, time.sleep = (lambda: None), pressed.append, (lambda _s: None)
+        own_console = lambda *a, **k: True
+        try:
+            _press("escape")
+        except ValueError as exc:
+            assert "own window" in str(exc)
+        else:
+            raise AssertionError("escape was pressed into the assistant window")
+        assert pressed == []
+        own_console = lambda *a, **k: False
+        _press("escape")
+        assert pressed == ["esc"], pressed
+    finally:
+        own_console, _ready_to_type, pyautogui.press, time.sleep = real
+
+
 def _check():
     assert app_name_ok("notepad")
     assert app_name_ok("Microsoft Edge")
@@ -832,6 +863,7 @@ def _check():
     assert not _searchish("notepad.exe", "Untitled - Notepad")
     assert own_console(r"C:\Windows\System32\cmd.exe - py app.py", 0)
     assert not own_console("Untitled - Notepad", 0)
+    _check_own_window_keys()
     wins = [(1, "Copilot Assistant", "python.exe"), (2, "Search", "searchhost.exe"), (3, "Program Manager", "explorer.exe"),
             (4, "Mail - Sohel - Outlook", "olk.exe"), (5, "Inbox - Outlook", "outlook.exe"), (6, "Untitled - Notepad", "notepad.exe")]
     assert match_window("Outlook", wins) == 4 and match_window("Microsoft Outlook", wins[4:]) == 5

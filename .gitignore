@@ -5,3 +5,14 @@ venv/
 .env
 .env.*
 node_modules/
+
+ogt-2026/
+
+.agents/
+.claude/
+.cursor/
+
+agent/
+*.pyc
+
+__pycache__

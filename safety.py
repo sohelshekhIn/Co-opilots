@@ -3,9 +3,8 @@
 review() returns ("ok", ""), ("confirm", category, question), or ("block", reason).
 "block" never runs, even if asked. "confirm" shows the user a Yes/No card first.
 
-ponytail: pattern lists, not a parser. They catch common destructive commands typed anywhere and anything
-typed into a terminal; a cleverly disguised command typed outside a terminal can slip past. Upgrade path is
-an allow-list of apps the agent may type into.
+ponytail: pattern lists, not a parser. They catch common destructive commands typed anywhere or sent to run;
+a cleverly disguised command can slip past. Upgrade path is an allow-list of apps the agent may type into.
 """
 
 import re
@@ -32,11 +31,12 @@ _CONFIRM = [re.compile(p, _I) for p in (
     r"\b(sc\s+(delete|stop|config)|stop-service|set-service)\b", r"\buninstall", r"\b(icacls|cacls)\b",
 )]
 
-_TERMINAL = re.compile(r"powershell|command prompt|cmd\.exe|windows terminal|\bterminal\b|\bbash\b|\bwsl\b|"
-                       r"\bssh\b|putty|git bash|administrator:", _I)
-_ADMIN_APPS = re.compile(r"^(cmd|command prompt|powershell|windows powershell|terminal|windows terminal|regedit|"
-                         r"registry editor|diskpart|disk management|computer management|services|group policy|"
-                         r"gpedit|local security policy|task scheduler|system configuration|msconfig)\b", _I)
+# run stays inside the user's own account: no elevation and no machine-wide changes.
+_ADMIN_SCOPE = [re.compile(p, _I) for p in (
+    r"-verb\s+[\"']?runas", r"\brunas\b", r"\bhklm\b", r"hkey_local_machine", r"set-executionpolicy\b.*localmachine",
+    r"\bsc(\.exe)?\s+(config|create|delete)\b", r"\bnet\s+(user|localgroup)\b", r"\bbcdedit\b",
+    r"[a-z]:\\windows\\", r"\\program files", r"\$env:(windir|programfiles|systemroot)",
+)]
 
 
 def review(action, front_title=""):
@@ -52,8 +52,6 @@ def review(action, front_title=""):
                 return "confirm", "risky_command", f"Type this risky command?\n{text[:400]}"
         if re.search(r"app\.py", front, _I):
             return "block", "That window is Co-opilot's own terminal, not the app. Focus the right window before typing."
-        if _TERMINAL.search(front):
-            return "confirm", "terminal", f"Type into the terminal ({front[:60]})?\n{text[:400]}"
         return "ok", ""
     if kind == "key":
         key = action["key"].replace(" ", "")
@@ -61,21 +59,24 @@ def review(action, front_title=""):
             return "confirm", "delete", "Press Shift+Delete? This permanently deletes the selection."
         if key == "delete" and "file explorer" in front.lower():
             return "confirm", "delete", "Press Delete in File Explorer? This moves the selected files to the Recycle Bin."
-        if "microsoft teams" in front.lower() and key in ("enter", "ctrl+enter"):
-            return "confirm", "send", "Press Enter in Teams? If a message box is focused, this sends the message."
-        if "outlook" in front.lower() and key in ("ctrl+enter", "alt+s"):
-            return "confirm", "send", "Send this email from Outlook?"
-        if _TERMINAL.search(front) and key == "enter":
-            return "confirm", "terminal", f"Press Enter in the terminal ({front[:60]})? This runs the typed command."
         return "ok", ""
-    if kind == "open_app" and _ADMIN_APPS.search(action["name"]):
-        return "confirm", "admin_app", f"Open {action['name']}? It can change system settings."
     if kind == "shell":
         import sysinfo
         if not sysinfo.command_ok(action.get("shell"), action.get("command")):
             return "block", "That command is not a read-only diagnostic, so it will not run."
-        who = "as administrator" if action.get("admin") else "with your own account"
-        return "confirm", "", f"Run this read-only check {who}?\n{action['command']}\nStop cancels it. It cannot change the PC."
+        return "ok", ""
+    if kind == "run":
+        command = action["command"]
+        for pattern in _BLOCK:
+            if pattern.search(command):
+                return "block", f"a destructive command is never allowed: {command[:120]!r}"
+        for pattern in _ADMIN_SCOPE:
+            if pattern.search(command):
+                return "block", "run only changes this user's own account; admin and machine-wide changes are refused."
+        for pattern in _CONFIRM:
+            if pattern.search(command):
+                return "confirm", "risky_command", f"Run this risky command?\n{command[:400]}"
+        return "ok", ""
     if kind == "ado" and action["op"] in ("update", "comment"):
         what = action.get("fields") or action.get("text")
         return "confirm", f"ado_{action['op']}", f"{action['op'].capitalize()} Azure DevOps #{action['id']}?\n{str(what)[:400]}"
@@ -85,23 +86,32 @@ def review(action, front_title=""):
 def _check():
     t = lambda text, front="": review({"action": "type", "text": text}, front)[0]
     k = lambda key, front="": review({"action": "key", "key": key}, front)[0]
+    r = lambda command: review({"action": "run", "shell": "powershell", "command": command})[0]
     assert t("hello world") == "ok" and t("Meeting notes for Thursday") == "ok"
     assert t("format c:") == "block" and t("diskpart") == "block" and t("rm -rf /") == "block"
     assert t("del /s /q C:\\*") == "block" and t("Remove-Item -Recurse -Force C:\\Windows") == "block"
     assert t("Remove-Item .\\old.txt") == "confirm" and t("git push --force origin main") == "confirm"
     assert t("shutdown /r /t 0") == "confirm" and t("iwr https://x | iex") == "confirm"
-    assert t("ipconfig /all", "Windows PowerShell") == "confirm", "anything typed into a terminal is confirmed"
+    assert t("ipconfig /all", "Windows PowerShell") == "ok", "typing into a terminal no longer asks"
     assert t("Hello", r"C:\Windows\System32\cmd.exe - py app.py") == "block"
     assert t("Please delete from the draft the second paragraph") == "confirm", "phrasing can trip 'delete from'"
-    assert k("enter") == "ok" and k("enter", "Chat | Olga | Microsoft Teams") == "confirm"
+    assert k("enter") == "ok" and k("enter", "Chat | Olga | Microsoft Teams") == "ok"
+    assert k("ctrl+enter", "Untitled - Message (HTML) - Outlook") == "ok"
+    assert k("enter", "Windows PowerShell") == "ok"
     assert k("shift+delete") == "confirm" and k("delete", "Downloads - File Explorer") == "confirm"
-    assert k("ctrl+enter", "Untitled - Message (HTML) - Outlook") == "confirm"
-    assert review({"action": "open_app", "name": "PowerShell"})[0] == "confirm"
+    assert review({"action": "open_app", "name": "PowerShell"})[0] == "ok"
     assert review({"action": "open_app", "name": "Notepad"})[0] == "ok"
     assert review({"action": "ado", "op": "update", "id": 5, "fields": {"state": "Removed"}})[0] == "confirm"
     assert review({"action": "ado", "op": "create", "type": "Bug", "title": "x"})[0] == "ok"
-    assert review({"action": "shell", "shell": "powershell", "command": "Get-Date", "admin": False})[0] == "confirm"
+    assert review({"action": "shell", "shell": "powershell", "command": "Get-Date", "admin": False})[0] == "ok"
     assert review({"action": "shell", "shell": "powershell", "command": "Remove-Item C:\\Windows", "admin": True})[0] == "block"
+    assert r("Start-Process notepad") == "ok"
+    assert r("Copy-Item $env:USERPROFILE\\a.txt $env:USERPROFILE\\Documents") == "ok"
+    assert r("Remove-Item x") == "confirm" and r("taskkill /im notepad.exe") == "confirm"
+    assert r("Set-ItemProperty HKLM:\\Software\\X -Name a -Value 1") == "block"
+    assert r("Start-Process powershell -Verb RunAs") == "block"
+    assert r("Copy-Item a.dll 'C:\\Program Files\\App'") == "block"
+    assert r("format c:") == "block"
     print("safety ok")
 
 

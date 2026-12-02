@@ -5,6 +5,7 @@ classic Outlook running, uses Outlook on the web in the signed-in browser instea
 event creates calendar items the same way. OneDrive files and the work email address are local.
 """
 
+import base64
 import json
 import os
 import re
@@ -18,7 +19,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import meetings
 import sysinfo
 
-OPS = ("next", "agenda", "mail", "person", "tasks", "files", "me", "recordings", "event")
+OPS = ("next", "agenda", "mail", "person", "tasks", "files", "me", "recordings", "event", "send_mail")
 _DO = re.compile(
     r"\b(open|join|click|send|reply|forward|accept|decline|delete|book|create|cancel|reschedule|"
     r"share|mute|launch|draft|compose)\b",
@@ -470,6 +471,8 @@ def run(action, chat=None):
         return present(action, {"email": _upn()})
     if op == "event":
         return event(action, chat)
+    if op == "send_mail":
+        return send_mail(action, chat)
     return present(action, _read(action, chat))
 
 
@@ -1321,6 +1324,129 @@ def event(action, chat=None):
             f"Choose **Save** there to keep it.\n{_when_text(action)}")
 
 
+# Sending mail: classic Outlook through COM, new Outlook through the web API. Both confirm in Sent Items.
+# The message travels as base64 JSON so no quoting in the body can break the script.
+_MAIL_PS = r"""
+$ErrorActionPreference = 'Stop'
+function Out-Json($obj) { ConvertTo-Json -InputObject $obj -Compress }
+try {
+  $m = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PAYLOAD__')) | ConvertFrom-Json
+  try { $o = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') }
+  catch { $o = New-Object -ComObject Outlook.Application }
+  $mail = $o.CreateItem(0)
+  foreach ($name in @($m.to)) { $null = $mail.Recipients.Add([string]$name) }
+  foreach ($name in @($m.cc)) { if ($name) { $r = $mail.Recipients.Add([string]$name); $r.Type = 2 } }
+  $null = $mail.Recipients.ResolveAll()
+  $bad = @($mail.Recipients | Where-Object { -not $_.Resolved } | ForEach-Object { $_.Name })
+  if ($bad.Count) { $mail.Delete(); Out-Json @{error='unresolved'; detail=($bad -join ', ')}; return }
+  $who = @($mail.Recipients | ForEach-Object { $_.Name + ' (' + $_.Address + ')' }) -join ', '
+  $mail.Subject = [string]$m.subject
+  $mail.HTMLBody = [string]$m.html
+  $mail.Send()
+  # Sent from here on: a failed check must not report an error, or the web path would send it again.
+  try {
+    $sent = $o.GetNamespace('MAPI').GetDefaultFolder(5).Items
+    for ($i = 0; $i -lt 30; $i++) {
+      $sent.Sort('[SentOn]', $true)
+      foreach ($s in $sent) { if ($s.Subject -eq $m.subject -and $s.SentOn -gt (Get-Date).AddMinutes(-5)) { Out-Json @{ok=$true; to=$who; confirmed=$true}; return }; break }
+      Start-Sleep -Milliseconds 500
+    }
+  } catch {}
+  Out-Json @{ok=$true; to=$who; confirmed=$false}
+} catch {
+  Out-Json @{error='failed'; detail=("" + $_.Exception.Message)}
+}
+"""
+
+_MAIL_WEB = """async m => {
+  const headers = {"Content-Type": "application/json", Accept: "application/json"};
+  const resolve = async name => {
+    if (name.includes("@")) return {name, address: name};
+    const r = await fetch('/api/v2.0/me/people?$top=1&$search="' + encodeURIComponent(name) + '"', {credentials: "include", headers});
+    const hit = r.ok ? ((await r.json()).value || [])[0] : null;
+    const address = hit && ((hit.EmailAddresses || [])[0] || {}).Address;
+    return address ? {name: hit.DisplayName || name, address} : {name, address: ""};
+  };
+  const to = await Promise.all(m.to.map(resolve));
+  const cc = await Promise.all((m.cc || []).map(resolve));
+  const bad = [...to, ...cc].filter(p => !p.address).map(p => p.name);
+  if (bad.length) return {error: "unresolved", detail: bad.join(", ")};
+  const box = p => ({EmailAddress: {Name: p.name, Address: p.address}});
+  const body = {Message: {Subject: m.subject, Body: {ContentType: "HTML", Content: m.html},
+                ToRecipients: to.map(box), CcRecipients: cc.map(box)}, SaveToSentItems: true};
+  const sent = await fetch("/api/v2.0/me/sendmail", {method: "POST", credentials: "include", headers, body: JSON.stringify(body)});
+  if (!sent.ok) return {error: "web", detail: sent.status + " " + (await sent.text()).slice(0, 200)};
+  const who = to.map(p => p.name + " (" + p.address + ")").join(", ");
+  try {
+    for (let i = 0; i < 30; i++) {
+      const r = await fetch("/api/v2.0/me/mailfolders/sentitems/messages?$top=5&$orderby=SentDateTime desc&$select=Subject",
+                            {credentials: "include", headers});
+      if (r.ok && ((await r.json()).value || []).some(x => x.Subject === m.subject)) return {ok: true, to: who, confirmed: true};
+      await new Promise(done => setTimeout(done, 500));
+    }
+  } catch (e) {}
+  return {ok: true, to: who, confirmed: false};
+}"""
+
+_MD_LINK_IN_MAIL = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+
+
+def _mail_html(text):
+    """Simple HTML from the plain or markdown-ish body: paragraphs, - bullets, **bold**, and links."""
+    def inline(line):
+        line = html_lib.escape(line)
+        line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line)
+        line = _MD_LINK_IN_MAIL.sub(r'<a href="\2">\1</a>', line)
+        return re.sub(r'(?<!href=")(https?://[^\s<]+)', r'<a href="\1">\1</a>', line)
+
+    out, bullets = [], []
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if line.startswith(("- ", "* ")):
+            bullets.append(f"<li>{inline(line[2:])}</li>")
+            continue
+        if bullets:
+            out.append("<ul>" + "".join(bullets) + "</ul>")
+            bullets = []
+        out.append(f"<p>{inline(line)}</p>" if line else "")
+    if bullets:
+        out.append("<ul>" + "".join(bullets) + "</ul>")
+    return "<div>" + "".join(out) + "</div>"
+
+
+def send_mail(action, chat=None):
+    """Send an email without opening Outlook, then check Sent Items. User-facing text."""
+    to = [str(n).strip() for n in action.get("to") or [] if str(n).strip()]
+    cc = [str(n).strip() for n in action.get("cc") or [] if str(n).strip()]
+    subject = str(action.get("subject") or "").strip()
+    body = str(action.get("body") or "").strip()
+    if not to or not subject or not body:
+        return "Not sent: an email needs at least one recipient, a subject, and a body."
+    message = {"to": to, "cc": cc, "subject": subject, "html": _mail_html(body)}
+    failures = []
+    for way in outlook_order(_running(), _classic_installed()):
+        if way == "classic":
+            payload = base64.b64encode(json.dumps(message).encode("utf-8")).decode()
+            data = _load(sysinfo._powershell("send mail", _MAIL_PS.replace("__PAYLOAD__", payload)))
+        elif chat is not None:
+            try:
+                page = web_page(chat)
+                data = page.evaluate(_MAIL_WEB, message) if page else {"error": "web", "detail": "Outlook on the web did not open"}
+            except Exception as exc:
+                data = {"error": "web", "detail": str(exc)}
+            finally:
+                _front(chat)
+        else:
+            continue
+        if data.get("ok"):
+            proof = "Confirmed in Sent Items." if data.get("confirmed") else "Sent, but it hasn't shown in Sent Items yet."
+            return f"Sent **{subject}** to {data.get('to') or ', '.join(to)}. {proof}"
+        if data.get("error") == "unresolved":
+            return f"Not sent: no one in the directory matched {data.get('detail')}. Use their email address."
+        failures.append(str(data.get("detail") or data.get("error") or way)[:160])
+    return "Not sent: Outlook didn't accept the message. " + " / ".join(failures)
+
+
 def _when_text(action):
     start = datetime.strptime(action["start"], "%Y-%m-%d %H:%M")
     repeat = action.get("repeat", "none")
@@ -1421,6 +1547,10 @@ def _glance_cal(items, now, end_hour=17):
 
 
 def _check():
+    assert send_mail({"to": ["a@b.ca"], "subject": "Hi", "body": " "}, None).startswith("Not sent")
+    assert send_mail({"to": [], "subject": "Hi", "body": "x"}, None).startswith("Not sent")
+    html = _mail_html("Hi <b>\n\n- one\n- two")
+    assert "&lt;b&gt;" in html and "<ul><li>one</li><li>two</li></ul>" in html, html
     day = datetime(2026, 11, 16, 13, 52)
     meets = [{"subject": "Backlog", "start": "2026-11-16 14:00", "end": "2026-11-16 14:30"},
              {"subject": "Sync", "start": "2026-11-16 16:00", "end": "2026-11-16 16:30"}]

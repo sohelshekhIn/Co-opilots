@@ -248,8 +248,6 @@ select,.set input[type=text],.set input:not([type]){font:13px var(--sans);color:
 <header>
   <h1><img src="public/assistant-logo-2.png?v=3" alt="" width="36" height="36">Copilot Assistant</h1>
   <p class="state" id="state" data-s="busy" role="status"><i></i><span id="stateText">Starting</span></p>
-  <button class="btn icon" id="pinBtn" type="button" aria-label="Pin Copilot Assistant on screen" title="Pin on screen" aria-pressed="false">
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M5.5 2.5h5M6.5 2.5v3L4.5 8v1h7V8l-2-2.5v-3M8 9v4.5"/></svg></button>
   <button class="btn icon" id="setBtn" type="button" aria-label="Settings" title="Settings (Ctrl+,)" aria-expanded="false" aria-controls="settings">
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 4.5h7M12 4.5h2M2 11.5h2M7 11.5h7"/><circle cx="10.5" cy="4.5" r="1.6"/><circle cx="5.5" cy="11.5" r="1.6"/></svg></button>
   <button class="btn" id="newBtn" type="button" disabled>
@@ -320,8 +318,6 @@ select,.set input[type=text],.set input:not([type]){font:13px var(--sans);color:
     <div class="set"><h3>While working</h3><div>
       <div class="opt-row"><p><label for="sHide">Hide this window</label><small>Minimise Copilot Assistant while it uses your mouse and keyboard.</small></p>
         <label class="switch"><input type="checkbox" role="switch" id="sHide" name="hide"></label></div>
-      <div class="opt-row"><p><label for="sPinned">Pin on screen</label><small>Keep Copilot Assistant visible when you use another app.</small></p>
-        <label class="switch"><input type="checkbox" role="switch" id="sPinned" name="pinned"></label></div>
       <div class="opt-row"><p><label for="sNotify">Notify when an answer is ready</label><small>A Windows notification when this window is not in front.</small></p>
         <label class="switch"><input type="checkbox" role="switch" id="sNotify" name="notify"></label></div>
     </div></div>
@@ -671,11 +667,6 @@ function applySettings(s) {
   root.dataset.text = s.text;
   root.style.setProperty("--accent", s.accent);
   $("sHide").checked = s.hide;
-  $("sHide").disabled = s.pinned;
-  $("sPinned").checked = s.pinned;
-  $("pinBtn").setAttribute("aria-pressed", String(s.pinned));
-  $("pinBtn").setAttribute("aria-label", s.pinned ? "Unpin Copilot Assistant from screen" : "Pin Copilot Assistant on screen");
-  $("pinBtn").title = s.pinned ? "Unpin from screen" : "Pin on screen";
   $("sNotify").checked = s.notify;
   $("sGlance").value = s.glance; $("sSugg").checked = s.suggestions;
   $("start").classList.toggle("off", !s.suggestions);
@@ -688,11 +679,10 @@ function saveSettings(patch) {
   if (!settings) return;
   const f = $("setForm");
   const next = Object.assign({}, settings, {
-    theme: f.theme.value, text: f.text.value, hide: $("sHide").checked, pinned: $("sPinned").checked, notify: $("sNotify").checked, glance: $("sGlance").value,
+    theme: f.theme.value, text: f.text.value, hide: $("sHide").checked, notify: $("sNotify").checked, glance: $("sGlance").value,
     accent: f.accent.value || settings.accent, suggestions: $("sSugg").checked, workday_end: +$("sEnd").value, refresh: +$("sRefresh").value,
     home_mode: $("sHome").value, home_address: $("sAddress").value, go_line: $("sLine").value, go_stop: $("sStop").value
   }, patch);
-  if (next.pinned) next.hide = false;
   applySettings(next);
   api("save_settings", next).then(s => { applySettings(s); $("saved").textContent = "Saved"; setTimeout(() => $("saved").textContent = "", 1500); });
 }
@@ -704,7 +694,6 @@ function showSettings(open) {
 }
 $("setForm").addEventListener("change", () => { homeFields(); saveSettings(); });
 $("glanceBar").addEventListener("click", () => { expanded = !expanded; layoutGlance(); });
-$("pinBtn").addEventListener("click", () => settings && saveSettings({ pinned: !settings.pinned }));
 $("setBtn").addEventListener("click", () => showSettings());
 $("setDone").addEventListener("click", () => showSettings(false));
 $("openLog").addEventListener("click", () => toggleLog(true));
