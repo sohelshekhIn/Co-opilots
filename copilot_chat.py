@@ -693,27 +693,56 @@ class CopilotChat:
         self._asked_sign_in = False
         self._wait_until_ready(timeout=60)
 
+    def _temporary_on(self):
+        """True when Copilot is already in a temporary chat.
+
+        Older builds renamed the composer to "Temporarily message Copilot".
+        Current builds keep "Message Copilot" and mark the Temporary chat
+        toggle with aria-pressed, plus a Leave temporary chat control.
+        """
+        page = self._page()
+        btn = page.get_by_role("button", name=re.compile(r"^temporary chat$", _NAME))
+        if btn.count():
+            try:
+                if (btn.first.get_attribute("aria-pressed") or "").lower() == "true":
+                    return True
+            except Exception:
+                pass
+        if page.get_by_role("button", name=re.compile(r"leave temporary chat", _NAME)).count():
+            return True
+        # Legacy composer label from the first Temporary chat rollout.
+        return bool(page.get_by_role("textbox", name=re.compile(r"temporarily message", _NAME)).count())
+
     def _go_temporary(self):
         """Temporary chats stay out of Recent chats and Copilot memory."""
         page = self._page()
-        temporary = page.get_by_role("textbox", name=re.compile(r"temporarily message", _NAME))
+        toggle = page.get_by_role(
+            "button", name=re.compile(r"^temporary chat$|^start a new temporary chat$", _NAME)
+        )
         for attempt in range(1 + _TEMPORARY_RETRIES):
-            if temporary.count():
+            if self._temporary_on():
                 break
             if attempt:
-                # The button can be missing while the page is still loading: start a fresh chat and try again.
+                # Missing or slow toggle while the page is still loading: fresh chat, then try again.
+                # Do not re-click while already on: Temporary chat is a toggle and a second click leaves it.
                 self.log(f"Temporary chat didn't open; retrying ({attempt} of {_TEMPORARY_RETRIES})")
                 try:
                     self._new_chat()
                 except Exception as exc:
                     self.log(f"New chat before retry failed: {exc}")
                 time.sleep(1.5)
-            if self._click_role("button", r"^temporary chat$"):
-                try:
-                    temporary.wait_for(timeout=4000)
-                except Exception:
-                    pass
-        if temporary.count():
+                if self._temporary_on():
+                    break
+            # Wait for the toggle to mount before clicking; first paint often lags the composer.
+            try:
+                toggle.first.wait_for(state="visible", timeout=4000)
+            except Exception:
+                pass
+            if self._click_role("button", r"^temporary chat$|^start a new temporary chat$"):
+                deadline = time.time() + 4
+                while time.time() < deadline and not self._temporary_on():
+                    time.sleep(0.2)
+        if self._temporary_on():
             self.log("Using a temporary chat (not saved to Recent chats)")
         else:
             self.log("Temporary chat unavailable; using a normal chat")
