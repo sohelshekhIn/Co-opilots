@@ -14,6 +14,7 @@ import commute
 import ado
 import meetings
 import copilot_chat
+import demos
 import desktop
 import files
 import insideops
@@ -412,6 +413,8 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
         if ensure_chat:
             ensure_chat()
 
+    if not attached and demos.run(task, tools, log, status, answer, need_chat):
+        return False
     try:
         go = None if attached else commute.ask(task)
     except Exception as exc:

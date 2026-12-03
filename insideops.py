@@ -45,10 +45,62 @@ TOPICS = [
     (r"translation", None, "/translations"),
     (r"accessibility (in the )?ops|ops accessibility", None, "/tbs/accessibility-in-the-ontario-public-service"),
 ]
+# Pinned questions (demo): a known question reads these exact pages, and the answer follows its own instruction.
+# Checked first, in order, so "take time off" never falls into the holiday question.
+PINNED = [
+    (r"\b(take|taking|book|booking|request|requesting|ask for|put in|submit)\b.{0,20}\b(time off|vacation|"
+     r"days? off|a day off|leave|absence)\b|\btime[- ]off (process|request)|\b(vacation|absence) request",
+     [HOME + "/ops/entering-an-absence-of-one-or-several-full-days-or-that-spans-a-weekend-or-that-is-a-combination-"
+             "of-full-and-partial-days-off"],
+     "First line: time off is requested in **WIN** (Employee Self Service) and your manager approves it. "
+     "Then list the steps from the page as a numbered list, one short line each, in the page's order, keeping the "
+     "names of buttons, tiles and pages in **bold**. Leave out the error messages. "
+     "End with one line on what happens after you submit (your manager approves it; you can edit until then)."),
+    (r"^(?!.*\bpay ?(days?|dates?|cheques?)\b).*?(\b(days?|holidays?)\b.{0,15}\boff\b|\bholidays?\b)",
+     [HOME + "/topical/2025/11/12/2026-pay-and-holiday-dates-accessible-version"],
+     lambda task, now: _holiday_focus(task, now)),
+]
+_MONTHS = ("january february march april may june july august september october november december").split()
+
+
+def asked_month(text, now):
+    """(year, month) when the question is about one month ("this month", "next month", "in December"), else None."""
+    text = (text or "").lower()
+    if re.search(r"\bthis month\b", text):
+        return now.year, now.month
+    if re.search(r"\bnext month\b", text):
+        return (now.year + 1, 1) if now.month == 12 else (now.year, now.month + 1)
+    for number, name in enumerate(_MONTHS, 1):
+        # "may" is also a verb: only a month after in/of/during/for
+        pattern = r"\b(in|of|during|for)\s+may\b" if name == "may" else rf"\b{name[:3]}({name[3:]})?\b"
+        if re.search(pattern, text):
+            return (now.year + 1 if number < now.month and not re.search(r"\b(last|past)\b", text) else now.year), number
+    return None
+
+
+def _holiday_focus(task, now):
+    month = asked_month(task, now)
+    if not month:
+        return ("First line: the next holiday off, with its weekday and date in **bold**. "
+                "Then a bullet list of every holiday on the page in date order, 'Weekday, Month Day: Name', "
+                "marking ones already past today with '(passed)'. No pay days.")
+    name = f"{_MONTHS[month[1] - 1].title()} {month[0]}"
+    return (f"The question is only about {name}. First line: how many holidays off fall in {name}, in **bold**. "
+            f"Then a bullet list of ONLY the holidays in {name}, in date order, 'Weekday, Month Day: Name'. "
+            f"Do not list holidays in any other month. If the page has none in {name}, say so in one line and give "
+            "the next holiday after it. No pay days.")
 _SITE = re.compile(r"\b(inside\s*ops|insideops|intranet|intra\.ontario\.ca)\b", re.I)
 _STOP = set("""a an and are about any at be by can could do does for from get give how i in is it its me my next
 of on or our please show tell than that the their there this to up us we what whats when where which who why will
 with would you your insideops inside ops intranet intra ontario ca""".split())
+
+
+def pinned(text):
+    """(links, instruction) for a pinned question, or None."""
+    for pattern, links, focus in PINNED:
+        if re.search(pattern, text or "", re.I):
+            return links, focus
+    return None
 
 
 def topics(text):
@@ -63,7 +115,7 @@ _DOES = re.compile(r"\b(make|create|set ?up|set|remind|reminder|schedule|send|op
 def wants(text):
     """Named InsideOPS, or a topic question. A topic word inside a request to do something stays a PC task."""
     text = text or ""
-    if _SITE.search(text):
+    if _SITE.search(text) or (pinned(text) and not _DOES.match(text)):
         return True
     return bool(topics(text)) and bool(_ASKS.match(text) or not _DOES.search(text))
 
@@ -151,11 +203,18 @@ def answer(task, chat, log, status):
     status("Checking InsideOPS")
     site = _Site(chat, log)
     year = datetime.now().year
-    found = topics(task)
-    link = lambda hit: hit.get("external_url") or HOME + hit["post_link"]
-    links = [link(h) for q, _p in found if q for h in site.search(q.format(year=year).split())[:1]]
-    links += [HOME + p for _q, p in found if p]
-    links += [link(h) for h in site.search(keywords(task))[:2]]
+    pin = pinned(task)
+    focus = ""
+    if pin:
+        links, focus = list(pin[0]), pin[1]
+        focus = focus(task, datetime.now()) if callable(focus) else focus
+        log(f"InsideOPS: pinned question, reading {', '.join(links)}")
+    else:
+        found = topics(task)
+        link = lambda hit: hit.get("external_url") or HOME + hit["post_link"]
+        links = [link(h) for q, _p in found if q for h in site.search(q.format(year=year).split())[:1]]
+        links += [HOME + p for _q, p in found if p]
+        links += [link(h) for h in site.search(keywords(task))[:2]]
     pages = []
     for link in dict.fromkeys(links):
         if len(pages) == _PAGES or not link.startswith(HOME):
@@ -168,11 +227,12 @@ def answer(task, chat, log, status):
             log(f"InsideOPS read failed: {link}: {exc}")
             continue
         if text:
-            pages.append({"title": title or link, "url": link, "modified": modified[:10], "text": text[:_PAGE_CHARS]})
+            limit = _PAGE_CHARS * 2 if pin else _PAGE_CHARS  # a pinned page is read whole: its steps run long
+            pages.append({"title": title or link, "url": link, "modified": modified[:10], "text": text[:limit]})
     if not pages:
         return f"I couldn't find this on InsideOPS. Try different words, or open [InsideOPS]({HOME})."
     status("Writing the answer")
-    return _write(task, pages, chat, log)
+    return _write(task, pages, chat, log, focus)
 
 
 _FORMAT = """Write the answer in Markdown, shaped by the question:
@@ -183,14 +243,15 @@ _FORMAT = """Write the answer in Markdown, shaped by the question:
 - Plain Markdown only: no JSON, no code blocks."""
 
 
-def _write(task, pages, chat, log):
+def _write(task, pages, chat, log, focus=""):
     """Copilot writes the answer from the page text only, as plain Markdown."""
     now = datetime.now()
     sources = "\n".join(f"- [{p['title']}]({p['url']})" + (f", updated {p['modified']}" if p["modified"] else "") for p in pages)
     material = "\n\n".join(f"### {p['title']}\n{p['url']}\n{p['text']}" for p in pages)
     prompt = ("Answer using ONLY the InsideOPS page text below. If it doesn't answer the question, say so in one line. "
               "No other knowledge, no PC actions.\n"
-              f"{_FORMAT}\nToday is {now:%A, %B %d, %Y}, {now:%H:%M}.\nQuestion:\n{task}\n\nInsideOPS pages:\n{material}")
+              f"{_FORMAT}\n" + (f"For this question: {focus}\n" if focus else "") +
+              f"Today is {now:%A, %B %d, %Y}, {now:%H:%M}.\nQuestion:\n{task}\n\nInsideOPS pages:\n{material}")
     try:
         summary = _plain(chat.send(prompt))
     except Exception as exc:
@@ -224,6 +285,21 @@ def _check():
     assert not wants("Can you make me reminder for every friday to fillout timesheet")
     assert not wants("open WIN and fill my timesheet") and wants("when is the timesheet deadline")
     assert topics("next pay day and next holiday")[0][0] == "{year} pay and holiday dates"
+    days_off, time_off = "What days are off in the OPS?", "If I wanted to take time off, what is the process for that?"
+    assert wants(days_off) and wants(time_off)
+    assert "holiday-dates" in pinned(days_off)[0][0] and "entering-an-absence" in pinned(time_off)[0][0]
+    assert "holiday-dates" in pinned("when is the next stat holiday")[0][0]
+    assert "entering-an-absence" in pinned("how do I book vacation days off")[0][0]
+    assert pinned("whats the next pay day and next holiday") is None, "pay questions keep the pay-and-holiday answer"
+    assert pinned("summarise my unread mail") is None and not wants("open notepad")
+    dec = datetime(2026, 12, 2)
+    month_q = "Which days are off this month in the OPS?"
+    assert wants(month_q) and "holiday-dates" in pinned(month_q)[0][0]
+    assert asked_month(month_q, dec) == (2026, 12) and "only about December 2026" in _holiday_focus(month_q, dec)
+    assert asked_month("any holidays next month", dec) == (2027, 1)
+    assert asked_month("what days are off in March", dec) == (2027, 3)
+    assert asked_month("holidays in may", dec) == (2027, 5) and asked_month("what days may I take off", dec) is None
+    assert asked_month(days_off, dec) is None and "next holiday off" in _holiday_focus(days_off, dec)
     assert keywords("What does InsideOPS say about flexible work?") == ["say", "flexible", "work"]
     assert api_paths(HOME + "/topical/2025/11/12/2026-pay-and-holiday-dates-accessible-version") == \
         ("post", "2026-pay-and-holiday-dates-accessible-version")

@@ -37,6 +37,7 @@ LOGIN_HOSTS = {
     "passwordreset.microsoftonline.com",
 }
 _READY_TIMEOUT = 300
+_TEMPORARY_RETRIES = 2  # tries after the first before falling back to a normal chat
 _REPLY_TIMEOUT = 120
 _NAME = re.IGNORECASE
 
@@ -694,13 +695,22 @@ class CopilotChat:
         """Temporary chats stay out of Recent chats and Copilot memory."""
         page = self._page()
         temporary = page.get_by_role("textbox", name=re.compile(r"temporarily message", _NAME))
-        for _ in range(2):
-            if temporary.count() or not self._click_role("button", r"^temporary chat$"):
+        for attempt in range(1 + _TEMPORARY_RETRIES):
+            if temporary.count():
                 break
-            try:
-                temporary.wait_for(timeout=4000)
-            except Exception:
-                continue
+            if attempt:
+                # The button can be missing while the page is still loading: start a fresh chat and try again.
+                self.log(f"Temporary chat didn't open; retrying ({attempt} of {_TEMPORARY_RETRIES})")
+                try:
+                    self._new_chat()
+                except Exception as exc:
+                    self.log(f"New chat before retry failed: {exc}")
+                time.sleep(1.5)
+            if self._click_role("button", r"^temporary chat$"):
+                try:
+                    temporary.wait_for(timeout=4000)
+                except Exception:
+                    pass
         if temporary.count():
             self.log("Using a temporary chat (not saved to Recent chats)")
         else:
