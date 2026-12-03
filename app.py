@@ -212,7 +212,7 @@ def describe(action):
         "open_url": "Opening a web page", "open_path": "Opening a folder", "look": "Checking the screen",
         "inspect": f"Checking {action.get('topic', 'this PC')}", "account": "Reading your work account",
         "shell": "Running a read-only check", "run": "Running a command in the background",
-        "ado": "Working in Azure DevOps", "list_dir": "Looking through files", "read_file": "Reading a file",
+        "ado": "Working in Azure DevOps", "ewrs": "Working in EWRS desk booking", "list_dir": "Looking through files", "read_file": "Reading a file",
         "write_file": "Saving a file", "read_clipboard": "Reading the clipboard",
     }
     if kind == "account" and action.get("op") == "recordings":
@@ -268,9 +268,60 @@ class Overlay:
             label.bind("<Enter>", lambda _e, w=label: w.configure(bg="#e0352b"))
             label.bind("<Leave>", lambda _e, w=label: w.configure(bg=self.ACCENT))
             self.stops.append((stop, label))
+        # A soft glow that follows the pointer, and a ring that spreads out where it clicks.
+        self.halo, halo = self._spot(self.HALO, alpha=0.55)
+        r = self.HALO // 2
+        halo.create_oval(2, 2, self.HALO - 2, self.HALO - 2, fill="#ff9a93", outline="")
+        halo.create_oval(r - 6, r - 6, r + 6, r + 6, fill=self.ACCENT, outline="#ffffff", width=2)
+        self.ring, self.ring_canvas = self._spot(self.RING, alpha=0.0)
+        self._ring_item = self.ring_canvas.create_oval(0, 0, 0, 0, outline=self.ACCENT, width=3)
+        self._ring_step = 0
+        self._last_pos = None
         self._shown = False
         self._fade = 1.0
         self._stopping = False
+
+    HALO, RING, RING_STEPS = 40, 120, 12
+
+    def _spot(self, size, alpha):
+        layer = self._layer(f"{size}x{size}+0+0", alpha=alpha, bg=self.KEY)
+        layer.attributes("-transparentcolor", self.KEY)
+        canvas = tk.Canvas(layer, width=size, height=size, bg=self.KEY, highlightthickness=0)
+        canvas.pack()
+        return layer, canvas
+
+    def _track(self):
+        if not self._shown:
+            return
+        point = ctypes.wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+        if (point.x, point.y) != self._last_pos:
+            self._last_pos = (point.x, point.y)
+            self.halo.geometry(f"+{point.x - self.HALO // 2}+{point.y - self.HALO // 2}")
+        self.root.after(16, self._track)
+
+    def ripple(self, x, y):
+        if not self._shown or _reduce_motion():
+            return
+        self.ring.geometry(f"+{x - self.RING // 2}+{y - self.RING // 2}")
+        self.ring.lift()
+        restart = self._ring_step == 0
+        self._ring_step = self.RING_STEPS
+        if restart:
+            self._spread()
+
+    def _spread(self):
+        if not self._shown or self._ring_step <= 0:
+            self._ring_step = 0
+            self.ring.attributes("-alpha", 0.0)
+            return
+        done = 1 - self._ring_step / self.RING_STEPS
+        eased = 1 - (1 - done) ** 2
+        radius, mid = 8 + (self.RING // 2 - 10) * eased, self.RING // 2
+        self.ring_canvas.coords(self._ring_item, mid - radius, mid - radius, mid + radius, mid + radius)
+        self.ring.attributes("-alpha", 0.85 * (1 - eased))
+        self._ring_step -= 1
+        self.root.after(30, self._spread)
 
     def _layer(self, geometry, alpha, bg):
         layer = tk.Toplevel(self.root, bg=bg)
@@ -317,6 +368,15 @@ class Overlay:
             stop.update_idletasks()
             self._seal(stop, click_through=False)
             stop.lift()
+        for layer in (self.ring, self.halo):
+            layer.deiconify()
+            layer.update_idletasks()
+            self._seal(layer)
+            layer.lift()
+        self._last_pos = None
+        self._ring_step = 0
+        self.ring.attributes("-alpha", 0.0)
+        self._track()
         self._fade = 1.0 if _reduce_motion() else 0.0
         self.tint.attributes("-alpha", self.TINT if self._fade else 0.04)
         self._pulse()
@@ -325,6 +385,8 @@ class Overlay:
         self._shown = False
         self.tint.withdraw()
         self.chrome.withdraw()
+        self.halo.withdraw()
+        self.ring.withdraw()
         for stop, _label in self.stops:
             stop.withdraw()
 
@@ -360,7 +422,8 @@ class OverlayThread:
                     if command is None:
                         root.quit()
                         return
-                    getattr(overlay, command)()
+                    name, *args = command if isinstance(command, tuple) else (command,)
+                    getattr(overlay, name)(*args)
             except queue.Empty:
                 pass
             root.after(50, poll)
@@ -384,6 +447,9 @@ class OverlayThread:
 
     def hide(self):
         self.commands.put("hide")
+
+    def ripple(self, x, y):
+        self.commands.put(("ripple", x, y))
 
     def close(self):
         self.commands.put(None)
@@ -489,6 +555,8 @@ class App:
         self._loaded = False
         self.web_ask = queue.Queue()
         self.overlay = OverlayThread(self.on_stop)
+        desktop.on_pointer = self.overlay.ripple
+        desktop.GLIDE = not _reduce_motion()
         self.window = webview.create_window(
             APP_NAME, UI.as_uri(), js_api=Api(self), width=SIDE_W, height=820, min_size=(420, 560),
             background_color="#0e0e0e" if self._dark() else "#f3f3f1")

@@ -31,6 +31,32 @@ from PIL import Image, ImageGrab
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.05
 
+GLIDE = True        # app.py turns this off when Windows "Animation effects" is off
+on_pointer = None   # app.py sets this to draw a click ripple at (x, y)
+
+
+def _glide(x, y, slowest=0.4):
+    """Move the cursor to (x, y) along an eased path, so the user can follow it. Quick for short hops."""
+    user32 = ctypes.windll.user32
+    sx, sy = pyautogui.position()
+    distance = ((x - sx) ** 2 + (y - sy) ** 2) ** 0.5
+    if GLIDE and distance > 3:
+        duration = min(slowest, 0.12 + distance / 5000)
+        start = time.perf_counter()
+        while (t := (time.perf_counter() - start) / duration) < 1:
+            eased = t * t * (3 - 2 * t)
+            user32.SetCursorPos(round(sx + (x - sx) * eased), round(sy + (y - sy) * eased))
+            time.sleep(0.007)
+    user32.SetCursorPos(x, y)
+
+
+def _pointer(x, y):
+    if on_pointer:
+        try:
+            on_pointer(x, y)
+        except Exception:
+            pass
+
 
 def dbg(hypothesis, location, message, **data):
     # #region agent log
@@ -356,17 +382,25 @@ def run(action, shot, on_slow=None):
     kind = action["action"]
     if kind in ("click", "double_click", "right_click"):
         x, y = _screen_xy(action["x"], action["y"], shot)
+        _glide(x, y)
+        _pointer(x, y)
         if kind == "right_click":
             pyautogui.click(x, y, button="right")
         else:
             pyautogui.click(x, y, clicks=2 if kind == "double_click" else 1, interval=0.08)
     elif kind == "move":
-        pyautogui.moveTo(*_screen_xy(action["x"], action["y"], shot), duration=0.15)
+        _glide(*_screen_xy(action["x"], action["y"], shot))
     elif kind == "drag":
         start = _screen_xy(action["x"], action["y"], shot)
         end = _screen_xy(action["to_x"], action["to_y"], shot)
-        pyautogui.moveTo(*start)
-        pyautogui.dragTo(*end, duration=0.5, button="left")
+        _glide(*start)
+        _pointer(*start)
+        pyautogui.mouseDown(*start, button="left")
+        try:
+            _glide(*end, slowest=0.6)
+        finally:
+            pyautogui.mouseUp(*end, button="left")
+        _pointer(*end)
     elif kind == "focus":
         focus_window(action["title"])
     elif kind == "window":
@@ -810,6 +844,7 @@ def _map_key(part):
 
 def _scroll(action, shot):
     x, y = _screen_xy(action["x"], action["y"], shot)
+    _glide(x, y)
     amount = max(1, min(20, int(action["amount"])))
     direction = action["direction"]
     if direction == "up":
@@ -847,6 +882,12 @@ def _check_own_window_keys():
 
 
 def _check():
+    home = pyautogui.position()
+    target = (home[0] + 200 if home[0] < 900 else home[0] - 200, home[1])
+    started = time.perf_counter()
+    _glide(*target)
+    assert pyautogui.position() == target and time.perf_counter() - started < 0.6, pyautogui.position()
+    _glide(*home)
     assert app_name_ok("notepad")
     assert app_name_ok("Microsoft Edge")
     assert not app_name_ok("notepad & calc")

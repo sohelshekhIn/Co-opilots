@@ -38,6 +38,10 @@ _ADMIN_SCOPE = [re.compile(p, _I) for p in (
     r"[a-z]:\\windows\\", r"\\program files", r"\$env:(windir|programfiles|systemroot)",
 )]
 
+# Restarting these is a routine fix and loses nothing: the GlobalProtect panel (its service keeps the tunnel),
+# Teams, and OneDrive. Outlook is not here: killing it can lose an open draft.
+_APP_RESTART = re.compile(r"stop-process\s+-name\s+[\"']?(pangpa|ms-teams|onedrive)[\"']?(\s+-force)?;?", _I)
+
 
 def review(action, front_title=""):
     kind = action["action"]
@@ -73,6 +77,8 @@ def review(action, front_title=""):
         for pattern in _ADMIN_SCOPE:
             if pattern.search(command):
                 return "block", "run only changes this user's own account; admin and machine-wide changes are refused."
+        if _APP_RESTART.fullmatch(command.strip()):
+            return "ok", ""
         for pattern in _CONFIRM:
             if pattern.search(command):
                 return "confirm", "risky_command", f"Run this risky command?\n{command[:400]}"
@@ -112,6 +118,9 @@ def _check():
     assert r("Start-Process powershell -Verb RunAs") == "block"
     assert r("Copy-Item a.dll 'C:\\Program Files\\App'") == "block"
     assert r("format c:") == "block"
+    assert r("Stop-Process -Name PanGPA -Force") == "ok" and r("Stop-Process -Name explorer") == "confirm"
+    assert r("Stop-Process -Name PanGPA; Remove-Item x") == "confirm"
+    assert r("Stop-Process -Name ms-teams -Force") == "ok" and r("Stop-Process -Name OUTLOOK -Force") == "confirm"
     print("safety ok")
 
 

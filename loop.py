@@ -1,5 +1,6 @@
 """One Copilot session for the app's lifetime. Each reply is a batch of up to 10 actions; up to 40 rounds per task."""
 
+import concurrent.futures
 import json
 import queue
 import re
@@ -15,6 +16,7 @@ import ado
 import meetings
 import copilot_chat
 import desktop
+import ewrs
 import files
 import insideops
 import protocol
@@ -67,6 +69,33 @@ _NOT_QUERY = {
     "link", "links", "document", "documents", "file", "files", "email", "emails", "mail", "message",
     "messages", "recording", "recordings", "deck", "item", "items", "one", "doc", "url", "devops", "pbi", "pbis",
 }
+_VPN = re.compile(r"\b(vpn|global ?protect|gp|tunnel)\b", re.I)
+# A problem word, so "email Julia in Outlook" does not run an Outlook health check but "Outlook won't sync" does.
+_TROUBLE = re.compile(r"(n't|\bnot\b|\bno\b|\bfail|\berror|\bbroken|\bstuck|\bslow|\bissue|\bproblem|\bfix|\btroubleshoot|"
+                      r"\bcrash|\bfreez|\bfrozen|\bhang|\bkeeps|\blag|\bblack|\bblank|\bcan ?not|\bwhy\b|\bhelp\b|\bcheck\b)", re.I)
+# ponytail: keyword routing; a task that names two areas gets both checks, more than two gets the first two.
+_PREFETCH = [
+    (re.compile(r"\b(wi-?fi|internet|network|ethernet|dns|offline|connection|router)\b", re.I), "network"),
+    (re.compile(r"\bteams\b", re.I), "teams"),
+    (re.compile(r"\b(outlook|outbox|inbox|mailbox|e-?mails? (are|is|not))\b", re.I), "outlook"),
+    (re.compile(r"\b(onedrive|sharepoint|office|word|excel|powerpoint|activation|activate)\b", re.I), "office"),
+    (re.compile(r"\b(sound|audio|mic|microphone|speakers?|headset|headphones?|bluetooth|earbuds?)\b", re.I), "audio"),
+    (re.compile(r"\b(monitors?|displays?|dock(ing)?|second screen|external screen|projector|resolution|scaling|flicker\w*)\b", re.I), "displays"),
+    (re.compile(r"\bprint(er|ers|ing)?\b", re.I), "printers"),
+    (re.compile(r"\b(slow|lag\w*|freez\w*|hang\w*|cpu|memory|ram|disk|storage|space)\b", re.I), "processes"),
+    (re.compile(r"\b(disk|storage|space|full)\b", re.I), "disks"),
+    (re.compile(r"(\b(mapped|network) (drive|folder)s?\b|\bshared? (drive|folder)s?\b|\\\\\w)", re.I), "drives"),
+    (re.compile(r"\b(password|bitlocker|certificate|entrust|intune|complian\w*|sign(ed)? ?in|log ?in|clock|time zone)\b", re.I), "security"),
+]
+
+
+def _prefetch_topics(task):
+    """Health checks worth running before the first Copilot round."""
+    topics = ["vpn"] if _VPN.search(task) else []
+    if _TROUBLE.search(task):
+        topics += [topic for pattern, topic in _PREFETCH if pattern.search(task) and topic not in topics]
+    return topics[:2]
+
 # A done that claims a change. Screen work alone does not prove it, so it gets one look first.
 _CLAIM = re.compile(r"\b(sent|emailed|messaged|posted|replied|created|saved|booked|submitted|scheduled|added|"
                     r"updated|filled|shared|forwarded)\b", re.I)
@@ -74,7 +103,7 @@ _CHECK = ("Before done, check this screenshot: is the task really finished (sent
           "the text actually there)? If not, finish it now, preferably with a background skill such as account "
           "send_mail or run. Report only what you can see or what a result confirmed.")
 # Actions whose own result proves the change happened.
-_PROOF = {"run", "write_file", "ado"}
+_PROOF = {"run", "write_file", "ado", "ewrs"}
 
 
 def _unproven(summary, ran):
@@ -508,6 +537,17 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
                 transcript += ("\nSteps that worked for a similar task before (reuse them in one batch if they fit; "
                                "check the result):\n" + "\n".join(
                                    f"- {s['task']}: {json.dumps(s['steps'], ensure_ascii=False)}" for s in shortcuts) + "\n")
+            topics = _prefetch_topics(task)
+            if topics:
+                log(f"Health check: {', '.join(topics)} (background)")
+                with concurrent.futures.ThreadPoolExecutor(len(topics)) as pool:
+                    for topic, out in zip(topics, pool.map(sysinfo.collect, topics)):
+                        transcript += f"\n{topic} check (already run, inspect {topic}):\n{out}\n"
+            if _ewrs(task):
+                # Upcoming bookings so Copilot does not rebook a day that is already taken.
+                transcript += ("\nEWRS tip: use action ewrs (background API). Prefer when=tomorrow|this_week|next_week "
+                               "or start/end/days for bulk. Default place is their last booking. "
+                               "Start with op bookings or options if the dates or building are unclear.\n")
             mode = ("\nPrefer a background skill or run over the screen. On screen, use keyboard shortcuts and the mouse "
                     "freely, and batch steps whose screens you can predict. If a click doesn't work, try another control. "
                     "Do every step yourself; use ask only for a decision, never to hand a step to the user or for permission.\n")
@@ -720,7 +760,7 @@ def _drive(task, chat, log, status, stop, instructed, facts, answer, tools, atta
     status("Done")
 
 
-_SKILLS = {"list_dir", "read_file", "write_file", "ado", "say", "ask", "account"}
+_SKILLS = {"list_dir", "read_file", "write_file", "ado", "say", "ask", "account", "ewrs"}
 _NEEDS_COORDS = {"click", "double_click", "right_click", "move", "drag", "scroll"}
 
 
@@ -737,7 +777,14 @@ def _needs_look(action, shot, stale):
 
 def _ewrs(task):
     """Desk booking has a known path. Don't send it through an InsideOPS search."""
-    return bool(re.search(r"\b(ewrs|book(?:ing)? a (?:desk|workspace)|desk booking|touchdown centres?)\b", task or "", re.I))
+    text = task or ""
+    if re.search(r"\b(ewrs|desk booking|touchdown centres?|my bookings)\b", text, re.I):
+        return True
+    if re.search(r"\b(?:book|reserve|cancel|check(?:ed)? ?(?:in|out))\w*\b(?:\W+\w+){0,6}?\W+"
+                 r"(?:desks?|workspaces?|workstations?|jarvis|yonge|hamilton|oshawa)\b", text, re.I):
+        return True
+    return bool(re.search(r"\b(?:desks?|workspaces?|workstations?)\b(?:\W+\w+){0,4}?\W+"
+                          r"(?:book|reserve|cancel|check ?in|check ?out)\w*\b", text, re.I))
 
 
 def _local_open(task, log, status, answer):
@@ -770,6 +817,8 @@ def _skill(action, tools):
     if kind == "account":
         tools.memory.remember(action)
         return account.run(action, tools.chat)
+    if kind == "ewrs":
+        return ewrs.run(action, tools.chat)
     if kind == "list_dir":
         return files.list_dir(action["path"])
     if kind == "read_file":
@@ -895,6 +944,17 @@ def _complete(reply):
 
 
 def _check():
+    assert _VPN.search("my vpn keeps dropping") and _VPN.search("GlobalProtect won't connect")
+    assert not _VPN.search("global warming report")
+    assert _prefetch_topics("my vpn keeps dropping") == ["vpn"]
+    assert _prefetch_topics("Outlook isn't syncing") == ["outlook"]
+    assert _prefetch_topics("Send an email to Julia in Outlook") == []
+    assert _prefetch_topics("my headset mic is not working in Teams") == ["teams", "audio"]
+    assert _prefetch_topics("second monitor is black after docking") == ["displays"]
+    assert _prefetch_topics("my PC is so slow") == ["processes"]
+    assert _prefetch_topics("can't open the shared drive") == ["drives"]
+    assert _prefetch_topics("Wi-Fi keeps dropping and the VPN fails") == ["vpn", "network"]
+    assert _prefetch_topics("write a poem about printers") == []
     typed = [{"action": "open_app", "name": "Outlook"}, {"action": "type", "text": "Hi"}]
     assert _unproven("The summary was sent to Julia.", typed)
     assert not _unproven("Your next meeting is at 3.", typed)
@@ -942,6 +1002,9 @@ def _check():
     assert _facts_text({"system": "PC"}, type("S", (), {"is_set": lambda self: False})()) == "PC"
     assert _local_open("what time is it", lambda *_: None, lambda *_: None, lambda *_: None) is False
     assert _ewrs("book a desk for tomorrow") and not _ewrs("what's my next meeting")
+    assert _ewrs("Book desks every Tuesday next month") and _ewrs("cancel my desk on Friday")
+    assert _ewrs("check in to my desk") and not _ewrs("book a meeting room on the 5th floor")
+    assert _ewrs("book jarvis tomorrow") and _ewrs("book next week at yonge") and _ewrs("my bookings")
     assert _account_needs_browser({"op": "recordings"})
     assert not _account_needs_browser({"op": "files"}) and not _account_needs_browser({"op": "tasks"})
     held = type("T", (), {"open_links": []})()

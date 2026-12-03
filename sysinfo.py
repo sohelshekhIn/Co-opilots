@@ -146,6 +146,8 @@ $up = (Get-Date) - $os.LastBootUpTime
     "disks": r"""
 Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
   "{0} {1:N1} GB free of {2:N1} GB ({3:N0}% free)" -f $_.DeviceID, ($_.FreeSpace/1GB), ($_.Size/1GB), (100*$_.FreeSpace/[math]::Max($_.Size,1)) }
+"Temp folder: {0:N1} GB" -f ((Get-ChildItem $env:TEMP -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB)
+"Downloads folder: {0:N1} GB" -f ((Get-ChildItem "$env:USERPROFILE\Downloads" -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB)
 """,
     "processes": r"""
 $cores = [Environment]::ProcessorCount
@@ -162,9 +164,15 @@ Get-Process | Sort-Object CPU -Descending | Select-Object -First 8 |
   ForEach-Object { "{0,-28} cpu {1,8:N1}s" -f $_.ProcessName, $_.CPU }
 """,
     "network": r"""
-Get-NetIPConfiguration | Where-Object { $_.IPv4Address } | ForEach-Object {
-  "{0}: {1} gateway {2} dns {3}" -f $_.InterfaceAlias, ($_.IPv4Address.IPAddress -join ','),
-    ($_.IPv4DefaultGateway.NextHop -join ','), ($_.DNSServer.ServerAddresses -join ',') }
+Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { "Adapter {0} ({1}): {2} {3}" -f $_.Name, $_.InterfaceDescription, $_.Status, $_.LinkSpeed }
+Get-NetIPConfiguration | Where-Object { $_.IPv4Address -and $_.NetAdapter.Status -eq 'Up' } | ForEach-Object {
+  $ip = $_.IPv4Address.IPAddress -join ','
+  "{0}: {1} gateway {2} dns {3} dhcp {4}" -f $_.InterfaceAlias, $ip,
+    ($_.IPv4DefaultGateway.NextHop -join ','), ($_.DNSServer.ServerAddresses -join ','), $_.NetIPv4Interface.Dhcp
+  if ($ip -like '169.254.*') { "  $($_.InterfaceAlias) has a 169.254 address: it got no address from the router (DHCP)." }
+  foreach ($gw in $_.IPv4DefaultGateway.NextHop | Where-Object { $_ -ne '0.0.0.0' }) {
+    $null = ping.exe -n 1 -w 1000 $gw; "  Router $gw answers: $($LASTEXITCODE -eq 0)" } }
+"Airplane mode / radios: see ms-settings:network-airplanemode"
 $null = ping.exe -n 1 -w 1500 8.8.8.8
 "Internet ping 8.8.8.8: $($LASTEXITCODE -eq 0)"
 try { $null = Resolve-DnsName login.microsoftonline.com -ErrorAction Stop; "DNS login.microsoftonline.com: ok" } catch { "DNS login.microsoftonline.com: failed" }
@@ -213,8 +221,12 @@ Get-CimInstance Win32_SoundDevice | ForEach-Object { "  {0}  status {1}" -f $_.N
 "Speakers and microphones (endpoints):"
 Get-PnpDevice -Class AudioEndpoint -PresentOnly -ErrorAction SilentlyContinue |
   ForEach-Object { "  {0}  {1}" -f $_.FriendlyName, $_.Status }
-$svc = Get-Service Audiosrv, AudioEndpointBuilder -ErrorAction SilentlyContinue
+$svc = Get-Service Audiosrv, AudioEndpointBuilder, bthserv -ErrorAction SilentlyContinue
 $svc | ForEach-Object { "Service $($_.Name): $($_.Status)" }
+"Bluetooth devices (paired):"
+Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue |
+  Where-Object FriendlyName -notmatch 'Enumerator|RFCOMM|LE Generic|Microsoft Bluetooth|Transport|Device Identification' |
+  Sort-Object FriendlyName -Unique | ForEach-Object { "  {0}  {1}" -f $_.FriendlyName, $(if ($_.Present) { $_.Status } else { 'not connected' }) }
 """,
     "cameras": r"""
 "Cameras:"
@@ -231,9 +243,15 @@ foreach ($cap in 'webcam', 'microphone') {
 }
 """,
     "outlook": r"""
+"Running: classic Outlook $([bool](Get-Process OUTLOOK -ErrorAction SilentlyContinue)), new Outlook $([bool](Get-Process olk -ErrorAction SilentlyContinue))"
+Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Outlook" -Filter *.ost -ErrorAction SilentlyContinue |
+  ForEach-Object { "Mailbox cache {0}: {1:N1} GB, updated {2:yyyy-MM-dd HH:mm}" -f $_.Name, ($_.Length / 1GB), $_.LastWriteTime }
+"Windows Search service (Outlook search): $((Get-Service WSearch -ErrorAction SilentlyContinue).Status)"
 try { $o = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch { $o = $null }
 if (-not $o) { "Classic Outlook is not running here (new Outlook has no local API). Read Outlook on screen instead."; return }
 $ns = $o.GetNamespace('MAPI'); $inbox = $ns.GetDefaultFolder(6)
+"Work Offline: $($ns.Offline); Exchange connection mode $($ns.ExchangeConnectionMode) (700 = online cached, 400/500 = offline or disconnected)"
+"Outbox (stuck unsent): $($ns.GetDefaultFolder(4).Items.Count)"
 "Unread in Inbox: $($inbox.UnReadItemCount)"
 "Latest unread:"
 $all = $inbox.Items; $all.Sort('[ReceivedTime]', $true); $unread = $all.Restrict('[UnRead] = True')
@@ -253,13 +271,124 @@ $pkg = Get-AppxPackage MSTeams -ErrorAction SilentlyContinue
 if ($pkg) { "New Teams version $($pkg.Version)" }
 $cache = "$env:LOCALAPPDATA\Packages\MSTeams_8wekyb3d8bbwe\LocalCache"
 if (Test-Path $cache) { "Cache size: {0:N0} MB" -f ((Get-ChildItem $cache -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB) }
+"Classic Teams installed: $(Test-Path "$env:LOCALAPPDATA\Microsoft\Teams\current\Teams.exe")"
 "Use inspect cameras to see whether Teams is using the camera or microphone right now."
 """,
     "printers": r"""
+"Print Spooler: $((Get-Service Spooler -ErrorAction SilentlyContinue).Status)"
+"Windows manages the default printer: $((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows' -ErrorAction SilentlyContinue).LegacyDefaultPrinterMode -ne 1)"
 Get-CimInstance Win32_Printer | ForEach-Object {
-  "{0}{1}  status {2}  port {3}" -f $_.Name, $(if ($_.Default) {' (default)'} else {''}), $_.PrinterStatus, $_.PortName }
+  $jobs = @(Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue)
+  "{0}{1}  status {2}  port {3}  jobs {4}{5}" -f $_.Name, $(if ($_.Default) {' (default)'} else {''}), $_.PrinterStatus, $_.PortName, $jobs.Count,
+    $(if ($jobs | Where-Object JobStatus -match 'Error|Blocked|Paused') { ' (a job is stuck)' } else { '' }) }
+""",
+    "office": r"""
+$od = Get-Process OneDrive -ErrorAction SilentlyContinue
+"OneDrive running: $([bool]$od)"
+Get-ChildItem 'HKCU:\Software\Microsoft\OneDrive\Accounts' -ErrorAction SilentlyContinue | ForEach-Object {
+  $p = Get-ItemProperty $_.PSPath
+  if ($p.UserEmail) { "OneDrive account $($_.PSChildName): $($p.UserEmail), folder $($p.UserFolder), exists $(Test-Path $p.UserFolder)" } }
+$kf = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction SilentlyContinue
+"Desktop folder: $($kf.Desktop); Documents: $($kf.Personal)"
+$c = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue
+if ($c) { "Microsoft 365 apps $($c.VersionToReport) ($($c.ProductReleaseIds)), updates enabled $($c.UpdatesEnabled -ne 'False')" } else { "Microsoft 365 apps (Click-to-Run) not found" }
+$id = Get-ItemProperty 'HKCU:\Software\Microsoft\Office\16.0\Common\Identity' -ErrorAction SilentlyContinue
+"Office signed in as: $(if ($id.ADUserName) { $id.ADUserName } else { 'unknown' })"
+"Office apps open: $((Get-Process WINWORD, EXCEL, POWERPNT, ONENOTE, MSACCESS -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique) -join ', ')"
+""",
+    "drives": r"""
+"Mapped drives:"
+Get-SmbMapping -ErrorAction SilentlyContinue | ForEach-Object { "  {0} -> {1}  {2}" -f $_.LocalPath, $_.RemotePath, $_.Status }
+Get-ChildItem HKCU:\Network -ErrorAction SilentlyContinue | ForEach-Object { "  saved {0}: -> {1}" -f $_.PSChildName, (Get-ItemProperty $_.PSPath).RemotePath }
+Get-PSDrive -PSProvider FileSystem | Where-Object DisplayRoot | ForEach-Object { "  {0}: -> {1}" -f $_.Name, $_.DisplayRoot }
+"Network locations and shortcuts:"
+Get-ChildItem "$env:APPDATA\Microsoft\Windows\Network Shortcuts" -ErrorAction SilentlyContinue | ForEach-Object { "  $($_.Name)" }
+"Internal shares need the office network or GlobalProtect: VPN tunnel $((Get-ItemProperty 'HKLM:\SOFTWARE\Palo Alto Networks\GlobalProtect\DEM' -ErrorAction SilentlyContinue).'tunnel-status')"
+""",
+    "security": r"""
+dsregcmd /status 2>$null | Select-String 'AzureAdJoined|DomainJoined|TenantName|AzureAdPrt |WorkplaceJoined' | ForEach-Object { $_.Line.Trim() }
+"MDM (Intune) enrolled: $([bool](Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction SilentlyContinue | Where-Object { (Get-ItemProperty $_.PSPath).ProviderID -eq 'MS DM Server' }))"
+$bl = (New-Object -ComObject Shell.Application).NameSpace('C:').Self.ExtendedProperty('System.Volume.BitLockerProtection')
+"BitLocker on C: $(switch ($bl) { 1 {'on'} 3 {'on'} 2 {'off'} 5 {'suspended'} default {"unknown ($bl)"} })"
+"Certificates (yours) expiring within 30 days:"
+Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.NotAfter -lt (Get-Date).AddDays(30) } |
+  ForEach-Object { "  {0} {1:yyyy-MM-dd}" -f $_.Subject.Substring(0, [Math]::Min(70, $_.Subject.Length)), $_.NotAfter }
+"Entrust Digital ID (eecwatch, eekas, eesystry) running: $([bool](Get-Process eecwatch, eekas, eesystry -ErrorAction SilentlyContinue))"
+try {
+  $r = Invoke-WebRequest https://login.microsoftonline.com -Method Head -UseBasicParsing -TimeoutSec 5
+  $skew = ((Get-Date).ToUniversalTime() - [datetime]::Parse($r.Headers.Date).ToUniversalTime()).TotalSeconds
+  "Clock is off by {0:N0} s (more than 300 s breaks sign-in); time zone {1}" -f $skew, (Get-TimeZone).Id
+} catch { "Clock check failed (offline?); time zone $((Get-TimeZone).Id)" }
+""",
+    "vpn": r"""
+$g = 'HKLM:\SOFTWARE\Palo Alto Networks\GlobalProtect'; $dir = 'C:\Program Files\Palo Alto Networks\GlobalProtect'
+$setup = Get-ItemProperty "$g\PanSetup" -ErrorAction SilentlyContinue
+if (-not $setup) { "GlobalProtect is not installed on this PC."; return }
+"GlobalProtect $($setup.CurrentVersion), portal $($setup.Portal)"
+$svc = Get-Service PanGPS -ErrorAction SilentlyContinue
+"Service PanGPS: $(if ($svc) { "$($svc.Status), start $($svc.StartType)" } else { 'missing' }); app PanGPA running: $([bool](Get-Process PanGPA -ErrorAction SilentlyContinue))"
+$on = foreach ($k in 'HKCU:', 'HKLM:') {
+  $v = (Get-ItemProperty "$k\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -ErrorAction SilentlyContinue).GlobalProtect
+  if ($v) { if ($v[0] % 2) { 'Off' } else { 'On' } } }
+"Startup apps 'GlobalProtect client': $(if ($on) { $on -join ',' } else { 'On (default)' }) (the PanGPS service also starts the app)"
+$vpns = @(Get-VpnConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue)
+"Windows VPN profiles (Settings > VPN): $(if ($vpns) { ($vpns | ForEach-Object { "$($_.Name) [$($_.ConnectionStatus)]" }) -join '; ' } else { 'none' })"
+$is = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+"Proxy: manual $(if ($is.ProxyEnable) { "on $($is.ProxyServer)" } else { 'off' }), auto-detect $([bool]$is.AutoDetect), setup script $(if ($is.AutoConfigURL) { $is.AutoConfigURL } else { 'none' })"
+if ($is.AutoConfigURL -match '^https?://([^/:]+)(?::(\d+))?') {
+  $c = New-Object Net.Sockets.TcpClient
+  try { $pac = $c.ConnectAsync($matches[1], $(if ($matches[2]) { [int]$matches[2] } else { 80 })).Wait(2000) } catch { $pac = $false } finally { $c.Close() }
+  "Proxy setup script reachable: $pac (unreachable off the office network without the VPN is normal)" }
+$dem = Get-ItemProperty "$g\DEM" -ErrorAction SilentlyContinue
+"Tunnel: $($dem.'tunnel-status'), $($dem.'tunnel-ip'), gateway $($dem.'gateway-location')"
+$pre = Get-ItemProperty "$g\PanSetup\PreLogonState" -ErrorAction SilentlyContinue
+if ($pre) { "Pre-logon: state $($pre.LogonState), gateway $($pre.ConnectedGateway)" }
+$a = Get-NetAdapter | Where-Object InterfaceDescription -match 'PANGP' | Select-Object -First 1
+if ($a) { "VPN adapter: $($a.Status), MTU $((Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).NlMtu)" }
+Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'PANGP|Virtual|Hyper-V' } |
+  ForEach-Object { "Network: $($_.Name) ($($_.InterfaceDescription)) $($_.LinkSpeed)" }
+$null = ping.exe -n 1 -w 1500 8.8.8.8
+"Internet ping 8.8.8.8: $($LASTEXITCODE -eq 0)"
+$tcp = New-Object Net.Sockets.TcpClient
+try { $ok = $tcp.ConnectAsync($setup.Portal, 443).Wait(3000) } catch { $ok = $false } finally { $tcp.Close() }
+"Portal reachable on 443: $ok"
+foreach ($h in 'www.ewrs.gov.on.ca', 'intra.ontario.ca') {
+  try { $ip = (Resolve-DnsName $h -DnsOnly -ErrorAction Stop | Where-Object IPAddress | Select-Object -First 1).IPAddress; "DNS $h -> $ip" }
+  catch { "DNS $h failed" } }
+"(www.ewrs.gov.on.ca resolving to 10.x means the VPN's internal DNS works.)"
+$log = "$dir\pan_gp_event.log"
+if (Test-Path $log) {
+  $hour = (Get-Date).AddHours(-1)
+  $lines = Get-Content $log -Tail 3000 | Where-Object { $_ -match '^\d\d/\d\d/\d{4} \d\d:\d\d' }
+  $drops = @($lines | Where-Object { $_ -match 'Tunnel is down' -and
+    [datetime]::ParseExact($_.Substring(0, 16), 'MM/dd/yyyy HH:mm', $null) -gt $hour }).Count
+  "Tunnel drops in the last hour: $drops"
+  "Recent VPN events:"
+  $lines | Where-Object { $_ -match 'Tunnel is|uthenticat|rror|fail|onnected|Gateway .*:' -and $_ -notmatch 'No change for gateway route' } |
+    Select-Object -Last 6 | ForEach-Object { "  " + $_.Substring(0, [Math]::Min(180, $_.Length)) } }
+$trb = "$dir\pan_gp_trb.log"
+if (Test-Path $trb) {
+  try {
+    $r = (Get-Content $trb | Where-Object { $_.Trim() } | Select-Object -Last 1) | ConvertFrom-Json
+    $when = [DateTimeOffset]::FromUnixTimeSeconds([long]$r.report_time).LocalDateTime
+    "Last GlobalProtect troubleshooting report ({0:yyyy-MM-dd HH:mm}): stage '{1}', error '{2}', network {3}, captive portal {4}, latency {5} ms, internal network {6}" -f `
+      $when, $r.error_stage, $r.error, $r.network_type, $r.captive_portal, $r.network_latency, $r.internal_network
+  } catch { "Troubleshooting report could not be read." } }
 """,
 }
+
+
+_DISPLAYS = r"""
+"Monitors Windows knows about:"
+Get-PnpDevice -Class Monitor -ErrorAction SilentlyContinue | ForEach-Object { "  {0}  {1}" -f $_.FriendlyName, $(if ($_.Present) { 'connected' } else { 'not connected' }) }
+"Graphics:"
+Get-CimInstance Win32_VideoController | ForEach-Object { "  {0} driver {1} ({2:yyyy-MM-dd})" -f $_.Name, $_.DriverVersion, $_.DriverDate }
+"Dock and USB-C/Thunderbolt:"
+Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object FriendlyName -match 'dock|DisplayLink|Thunderbolt|USB4 Host|USB-C|ThinkPad.*Dock' |
+  ForEach-Object { "  {0}  {1}" -f $_.FriendlyName, $_.Status }
+$dpi = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).LogPixels
+"Scale (saved for this user): $(if ($dpi) { "$([math]::Round($dpi / 96 * 100))%" } else { 'Windows default (recommended)' })"
+"""
 
 
 def collect(topic):
@@ -282,8 +411,9 @@ def collect(topic):
         return _clip(front + "\n" + _powershell("now", _NOW))
     if topic == "displays":
         import desktop
-        return "\n".join(f"monitor {i}{' (main)' if p else ''}: {r - l}x{b - t} at ({l},{t})"
-                         for i, (l, t, r, b, p) in enumerate(desktop.monitors(), 1))
+        shown = "\n".join(f"monitor {i}{' (main)' if p else ''}: {r - l}x{b - t} at ({l},{t})"
+                          for i, (l, t, r, b, p) in enumerate(desktop.monitors(), 1))
+        return _clip(shown + "\n" + _powershell("displays", _DISPLAYS))
     command = _COMMANDS.get(topic)
     if command is None:
         raise ValueError(f"unknown topic: {topic}")
@@ -548,8 +678,11 @@ if __name__ == "__main__":
     _check_diagnose()
     _check_history()
     _check_shortcuts()
-    for name in ("system", "disks", "windows"):
+    for name in ("system", "disks", "windows", "network", "office", "drives", "security", "printers", "displays"):
         out = collect(name)
-        assert out and "unknown" not in out, (name, out)
+        assert out and "unknown topic" not in out and "timed out" not in out, (name, out)
         print(f"== {name} ==\n{out}\n")
+    vpn = collect("vpn")
+    assert "Tunnel:" in vpn or "not installed" in vpn, vpn
+    print(f"== vpn ==\n{vpn}\n")
     print("sysinfo ok")

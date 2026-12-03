@@ -473,18 +473,20 @@ class CopilotChat:
             pass
         return total
 
-    def side_page(self):
-        """A second tab in the same signed-in browser for other sites (Azure DevOps); the chat ignores it."""
-        side = getattr(self, "_side", None)
+    def side_page(self, name="side"):
+        """Another tab in the same signed-in browser for other sites (Outlook, Azure DevOps, EWRS); the chat ignores it.
+        Each name gets its own tab, so one site's navigation never breaks another's."""
+        sides = self.__dict__.setdefault("_sides", {})
+        side = sides.get(name)
         if side and not side.is_closed():
             return side
         self._opening_side = True
         try:
-            self._side = self.context.new_page()
+            side = sides[name] = self.context.new_page()
         finally:
             self._opening_side = False
-        self._side.set_default_timeout(30_000)
-        return self._side
+        side.set_default_timeout(30_000)
+        return side
 
     def front(self):
         try:
@@ -493,7 +495,7 @@ class CopilotChat:
             pass
 
     def _on_page(self, page):
-        if getattr(self, "_opening_side", False) or page is getattr(self, "_side", None):
+        if getattr(self, "_opening_side", False) or page in self.__dict__.get("_sides", {}).values():
             return
         self.page = page
         self._session = None

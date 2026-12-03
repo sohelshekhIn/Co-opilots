@@ -10,7 +10,7 @@ from datetime import datetime
 MAX_BATCH = 10
 TOPICS = ("system", "disks", "processes", "network", "services", "events", "windows", "apps",
           "startup", "battery", "updates", "printers", "displays", "audio", "cameras", "outlook", "teams",
-          "now", "history")
+          "now", "history", "vpn", "office", "drives", "security")
 
 PLAYBOOKS = """Work account (no screen, already signed in):
 - account reads this user's Outlook and OneDrive. Use it for meetings, mail, a person, tasks, and recent work files.
@@ -47,12 +47,86 @@ Playbooks:
   Report exactly what the send_mail result says; if it says "Not sent", say so.
 - OPS systems (use the matching one; do not wander the intranet looking for it):
   EWRS at https://www.ewrs.gov.on.ca is the only desk booking tool. It is not WIN. A desk on the calendar is "Workstation … Reserved" from EWRS-noreply@ontario.ca; cancelling that Outlook event does not cancel the desk.
-  Book, Cancel, or Check-In only when asked; then finish it without asking again. Open that site and use these controls, in order: Home, Book a workspace, Location, Floor (several allowed), Time period, Start date, then Repeat and End date only for more than one day, Search, Book, Yes.
-  Weekdays only. A normal office is the same day through 28 days ahead. A Touchdown Centre is at most 7 days ahead, not a repeating booking, and some floors refuse the same day.
-  Check in from My Bookings, on the office network, the same day. Full day and morning by 10:00, afternoon by 1:00. A reminder comes 30 minutes before; miss it and the desk is released. If check-in fails on site, disconnect Global Protect, check in, then reconnect. Check out from My Bookings when leaving.
-  First visit with no access: Register now, reporting manager and division, up to five delegates. The manager approves (a reminder every three days, the request expires after two weeks). Help is EWRSfeedback@ontario.ca, or Contact Us in EWRS.
+  Use the ewrs action for everything in EWRS (it works in the background, no screen); open the site only if the user asks to see it.
+  Book, Cancel, Check-In or Check-Out only when asked; then finish it without asking again.
+  Dates: prefer "when": today|tomorrow|this_week|next_week for those phrases. For "every Tuesday until Dec 31" or a list of days,
+  use start/end/days or dates (YYYY-MM-DD). Never invent a building: missing place and time default to their last booking
+  (usually 222 Jarvis, 2nd Floor-CAC, Full Day for this user). Optional building (jarvis, yonge, hamilton, oshawa),
+  floors (2nd), time (morning|afternoon|full), desk (WS-2B038).
+  Weekdays only. Normal floors open 28 days ahead; a Touchdown Centre is 7 days and cannot use one repeat booking
+  (the action books day by day there). One repeat booking is used when one desk is free on every day of a regular pattern.
+  Check in / check out with ewrs checkin or checkout (office network; if check-in fails, disconnect GlobalProtect and retry).
+  Deadlines: full day and morning by 10:00, afternoon by 1:00. Help: EWRSfeedback@ontario.ca.
   WIN is pay, time, and leave, opened from InsideOPS. It needs an OPS computer. From home it also needs Global Protect. It does not book desks.
   InsideOPS (intra.ontario.ca) is already read in the background for policy and how-to questions. OPSSC (1-888-996-7772, opssc@ontario.ca, ONRequest) is the IT and HR desk. IFIS is expenses. LearnON is training. Global Protect is the VPN.
+- VPN (GlobalProtect, Palo Alto): start from the VPN check in the message (or inspect vpn). Do not guess.
+  The panel: open_app GlobalProtect opens it at the bottom right (status, gateway, Change Gateway). Its three-line menu at
+  the top right has Refresh Connection, Report an Issue, Settings, and Disconnect (or Connect).
+  Settings has Connections, Troubleshooting (Collect Logs), and Sign Out. There is no command line to connect.
+  Not connected and no internet: fix the network first (ms-settings:network-wifi or a cable). If the report says captive
+  portal True, open_url http://neverssl.com so the hotel or cafe sign-in page appears, then Refresh Connection.
+  Not connected but internet and portal are fine, or an authentication error: Refresh Connection. If it still fails,
+  Settings, Sign Out, then Connect, so a fresh Microsoft sign-in appears for the user.
+  Connected but internal sites fail (www.ewrs.gov.on.ca not 10.x, or a site will not load): run ipconfig /flushdns,
+  then Refresh Connection.
+  Drops ("Tunnel is down" lines) or slow: name the drop count and the network. Suggest a cable or a stronger Wi-Fi spot,
+  and Change Gateway (Canada Central or Canada East) only when the user agrees.
+  Panel frozen or app not running: run Stop-Process -Name PanGPA -Force, wait 3000, open_app GlobalProtect.
+  Still failing, or it needs admin (service restart, network reset, reinstall): Settings, Troubleshooting, Collect Logs,
+  then tell the user to contact OPSSC with the stage and error from the report.
+  After a fix, inspect vpn again and report what changed. Disconnect only when asked (EWRS check-in on site).
+  Windows side of the VPN (the check lists all of it; change only what the task asks):
+  VPN page: open_url ms-settings:network-vpn (Windows VPN profiles, Add VPN, Allow VPN over metered networks, Allow VPN
+  while roaming). GlobalProtect is not listed there. A Windows VPN profile connects in the background:
+  run rasdial "<profile name>" (and rasdial "<profile name>" /disconnect); Get-VpnConnection shows its status.
+  Startup: open_url ms-settings:startupapps, toggle "GlobalProtect client" (grey toggles are set by IT). The PanGPS
+  service starts the app anyway, so an Off toggle alone does not stop the VPN.
+  Proxy: open_url ms-settings:network-proxy. The office setup script (proxy.pac) only answers on the office network or the VPN.
+  A manual proxy left on can block the portal; turn it off with run Set-ItemProperty
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' ProxyEnable 0.
+  Adapters: open_url ms-settings:network-advancedsettings, or open_app ncpa.cpl ("PANGP Virtual Ethernet Adapter" is the
+  VPN). Disabling adapters, Network reset, and the PanGPS service need admin: send the user to OPSSC.
+- PC troubleshooting: the matching check is usually already in the message; otherwise inspect that topic. Fix in this
+  order: a background run, then a Settings page, then OPSSC for anything that needs admin. Say what the check showed,
+  what you changed, and inspect again after. Ask before deleting anything.
+  Wi-Fi and internet (inspect network): Wi-Fi Down or off: open_url ms-settings:network-wifi or
+  ms-settings:network-airplanemode. A 169.254 address or the router not answering: turn Wi-Fi off and on, or forget and
+  rejoin (ms-settings:network-wifisettings, Manage known networks). Router answers but no internet: the router or
+  provider. DNS fails: run ipconfig /flushdns. Release/renew and Network reset need admin.
+  Teams (inspect teams): slow, blank, or not signing in (not during a call): run Stop-Process -Name ms-teams -Force,
+  then open_app Teams. Still broken: clear its cache (asks first): run Remove-Item
+  "$env:LOCALAPPDATA\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\*" -Recurse -Force while Teams is
+  closed, then open_app Teams. Camera or mic not working: inspect cameras (privacy, which app holds it), close that
+  app, then Teams Settings, Devices.
+  Outlook (inspect outlook): Work Offline True: Send / Receive tab, Work Offline. Outbox above 0: open the Outbox and
+  send the item again (a large attachment is the usual cause). Search finds nothing: Windows Search must be Running;
+  rebuilding the index needs admin. Add-in or crash problems: run Start-Process outlook.exe -ArgumentList '/safe'.
+  Close Outlook with its window, never Stop-Process (a draft may be open). New or classic: the toggle at the top right.
+  OneDrive and Office (inspect office): OneDrive not running: open_app OneDrive. Sync stuck: run Stop-Process -Name
+  OneDrive -Force, then open_app OneDrive. Office sign-in, activation, or updates: open Word, File, Account (Sign in,
+  Update Options, Update Now); the work account is at ms-settings:workplace.
+  Audio and Bluetooth (inspect audio): wrong speaker or mic: key win+ctrl+v (output picker) or ms-settings:sound.
+  Headset will not connect: ms-settings:bluetooth, turn Bluetooth off and on, then Remove device and pair again.
+  Mic blocked for apps: ms-settings:privacy-microphone.
+  Displays and dock (inspect displays): second screen black: key win+p then Extend, or run DisplaySwitch.exe /extend
+  (/clone, /internal, /external). ms-settings:display, Multiple displays, Detect. Frozen or flickering picture: key
+  win+ctrl+shift+b (resets the graphics driver). "not connected" in the check means no signal: replug the dock's
+  USB-C cable or the monitor cable. Size of text: ms-settings:display, Scale.
+  Printers (inspect printers): stuck job: run Get-PrintJob -PrinterName '<name>' | Remove-PrintJob. Default printer:
+  run Invoke-CimMethod -InputObject (Get-CimInstance Win32_Printer -Filter "Name='<name>'") -MethodName SetDefaultPrinter.
+  Secure Print and OPS Follow-Me jobs are released at the printer. Spooler or driver problems need admin.
+  Slow PC (inspect processes, then disks and updates): name the top CPU and memory users; close an app with its window,
+  not Stop-Process. Low disk: ms-settings:storagesense (Cleanup recommendations), or empty Temp (asks first): run
+  Remove-Item "$env:TEMP\\*" -Recurse -Force -ErrorAction SilentlyContinue. Restart pending or a long uptime: suggest a
+  restart; never restart without asking.
+  Shared and mapped drives (inspect drives): internal shares need the office network or the VPN first. Map one: run
+  net use Z: \\\\server\\share /persistent:yes (ask the user for the path if unknown). A red X drive: open_path Z:\\ to
+  reconnect, or remove and map again (ask first).
+  Account and security (inspect security): password change or reset: open_url https://mysignins.microsoft.com/security-info
+  or OPSSC; never type a password. AzureAdPrt NO means Windows lost the work sign-in: tell the user to lock (Windows+L)
+  and sign in again. Intune or compliance: ms-settings:workplace, the work account, Info, Sync. BitLocker recovery key:
+  open_url https://myaccount.microsoft.com/device-list. Clock off by more than 300 s: ms-settings:dateandtime, Sync now.
+  A certificate expiring soon or Entrust not running: OPSSC.
 - Deeper PC checks: prefer inspect. When that is not specific enough, shell runs one read-only PowerShell or cmd command; admin true raises the Windows approval prompt, and Stop cancels it.
 - Changes in this user's own account: run executes one hidden PowerShell or cmd command (up to 60 s) and returns its output.
   Use it instead of clicking when a command can do the job. Admin and machine-wide changes (RunAs, HKLM, services,
@@ -67,6 +141,9 @@ EVENT_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday"
 ACCOUNT_WHEN = ("today", "tomorrow", "week")
 ACCOUNT_FOCUS = ("email", "title", "manager")
 ADO_OPS = ("get", "query", "create", "update", "comment", "import_excel")
+EWRS_OPS = ("options", "bookings", "find", "book", "cancel", "checkin", "checkout")
+EWRS_TIMES = ("morning", "afternoon", "full")
+EWRS_WHEN = ("today", "tomorrow", "this_week", "next_week")
 WRITE_MODES = ("create", "append", "overwrite")
 
 FLOW = """How to work (be smart, not busy):
@@ -109,6 +186,20 @@ first success; if unknown, ask the user for it). ops:
 - update {"id","fields":{...}}; comment {"id","text"}
 - import_excel {"file","sheet"?,"type","parent","columns":{"Excel header":"field"}} creates one child per row after the
   user approves a preview. Read the file first, then map every header to a field or "skip".
+EWRS desk booking (no screen): {"action":"ewrs","op":"options"|"bookings"|"find"|"book"|"cancel"|"checkin"|"checkout"}.
+- options: buildings, floors, last-used place, favourites. bookings: upcoming with cancel/check-in/check-out flags.
+- find and book dates: "when":"tomorrow"|"today"|"this_week"|"next_week", or "dates":["2026-12-03",...], or
+  "start"+"end" (YYYY-MM-DD) + "days":["monday",...] (default Mon–Fri). Optional building, floors, time, desk.
+  Missing place/time = last booking. book skips already-booked days, weekends, and days past the window; one repeat
+  booking when one desk fits every day (not on Touchdown Centres); otherwise day by day (favourites first).
+  Report the result as written. Prefer find before book only when the user asks what is free.
+- cancel: "when" or "dates" or "start"/"end"/"days", optional time. checkin / checkout: today's booking.
+Examples: {"action":"ewrs","op":"book","when":"tomorrow"}
+{"action":"ewrs","op":"book","when":"next_week","days":["tuesday","thursday"],"desk":"WS-2B038"}
+{"action":"ewrs","op":"book","start":"2026-12-16","end":"2026-12-31","days":["monday","wednesday","friday"],"building":"jarvis"}
+{"action":"ewrs","op":"cancel","when":"this_week"}
+{"action":"ewrs","op":"bookings"}
+{"action":"ewrs","op":"checkin"}
 Field names: title, description, acceptance_criteria, tags ("a; b"), state, assigned_to, area, iteration, priority,
 effort, story_points, or any reference name such as Custom.Team.
 Account (Outlook and OneDrive, no screen): {"action":"account","op":"next"|"agenda"|"mail"|"person"|"tasks"|"files"|"me"|"recordings"|"event"|"send_mail"}.
@@ -240,9 +331,9 @@ CAPABILITY_REMINDER = ('This application executes your JSON actions on the user\
 _POINT_ACTIONS = {"click", "double_click", "right_click", "move"}
 _ACTIONS = _POINT_ACTIONS | {"type", "key", "scroll", "open_app", "focus", "focus_info", "inspect", "shell", "run", "wait", "done",
                              "drag", "open_url", "open_path", "window", "read_clipboard",
-                             "list_dir", "read_file", "write_file", "ado", "say", "ask", "look", "account"}
+                             "list_dir", "read_file", "write_file", "ado", "say", "ask", "look", "account", "ewrs"}
 # These end a batch: the next step depends on what they return.
-_ENDS_BATCH = {"done", "ask", "look", "account", "focus_info", "shell", "run"}
+_ENDS_BATCH = {"done", "ask", "look", "account", "focus_info", "shell", "run", "ewrs"}
 # Mouse and keyboard actions: they take over the user's PC, so the overlay shows and a screenshot is needed.
 VISIBLE = {"click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "open_app", "focus",
            "window", "open_url", "open_path"}
@@ -398,6 +489,8 @@ def _validate(obj):
         return _validate_account(obj)
     if action == "ado":
         return _validate_ado(obj)
+    if action == "ewrs":
+        return _validate_ewrs(obj)
     if action == "type":
         text = obj.get("text")
         if not isinstance(text, str) or text == "":
@@ -524,6 +617,56 @@ def _validate_ado(obj):
     return out
 
 
+def _validate_ewrs(obj):
+    op = str(obj.get("op") or "").strip().lower()
+    if op not in EWRS_OPS:
+        return None
+    out = {"action": "ewrs", "op": op}
+    day = lambda v: datetime.strptime(str(v).strip(), "%Y-%m-%d").date().isoformat()
+    try:
+        dates = obj.get("dates") or []
+        if not isinstance(dates, list) or len(dates) > 120:
+            return None
+        if dates:
+            out["dates"] = [day(d) for d in dates]
+        for key in ("start", "end"):
+            if obj.get(key):
+                out[key] = day(obj[key])
+    except ValueError:
+        return None
+    if "end" in out and ("start" not in out or out["end"] < out["start"]):
+        return None
+    when = str(obj.get("when") or "").strip().lower().replace(" ", "_").replace("-", "_")
+    when = {"thisweek": "this_week", "nextweek": "next_week"}.get(when, when)
+    if when and when not in EWRS_WHEN:
+        return None
+    if when:
+        out["when"] = when
+    if op in ("find", "book", "cancel") and not ("dates" in out or "start" in out or "when" in out):
+        return None
+    days = [str(d).strip().lower() for d in obj.get("days") or []]
+    if any(d not in EVENT_DAYS for d in days):
+        return None
+    if days:
+        out["days"] = days
+    time = str(obj.get("time") or "").strip().lower()
+    time = {"full day": "full", "am": "morning", "pm": "afternoon"}.get(time, time)
+    if time and time not in EWRS_TIMES:
+        return None
+    if time:
+        out["time"] = time
+    for key in ("building", "desk"):
+        if _text(obj.get(key), 120):
+            out[key] = obj[key].strip()
+    floors = obj.get("floors")
+    floors = [floors] if isinstance(floors, str) else floors or []
+    if not isinstance(floors, list) or not all(_text(f, 120) for f in floors):
+        return None
+    if floors:
+        out["floors"] = [f.strip() for f in floors]
+    return out
+
+
 def _validate_event(obj, out):
     subject, start = obj.get("subject"), obj.get("start")
     if not _text(subject, 120) or not _text(start, 16):
@@ -617,6 +760,17 @@ def _check():
     assert imp == [{"action": "ado", "op": "import_excel", "parent": 123, "type": "Product Backlog Item",
                     "file": "x.xlsx", "columns": {"Name": "title"}}], imp
     assert parse_actions("", [("json", '{"action":"ado","op":"delete","id":5}')]) is None
+    ewrs = lambda body: parse_actions("", [("json", '{"action":"ewrs",' + body + '}')])
+    assert ewrs('"op":"book","start":"2026-12-07","end":"2026-12-31","days":["Tuesday"],"time":"Full Day","floors":"2nd"') == [
+        {"action": "ewrs", "op": "book", "start": "2026-12-07", "end": "2026-12-31", "days": ["tuesday"],
+         "time": "full", "floors": ["2nd"]}]
+    assert ewrs('"op":"book","when":"next week","days":["tuesday"]') == [
+        {"action": "ewrs", "op": "book", "when": "next_week", "days": ["tuesday"]}]
+    assert ewrs('"op":"bookings"') == [{"action": "ewrs", "op": "bookings"}]
+    assert ewrs('"op":"book"') is None and ewrs('"op":"book","dates":["2026-13-01"]') is None
+    assert ewrs('"op":"book","start":"2026-12-09","end":"2026-12-01"') is None
+    assert ewrs('"op":"book","dates":["2026-12-08"],"days":["funday"]') is None
+    assert ewrs('"op":"book","when":"sometime"') is None
     fetched = parse_actions("", [("json", '{"actions":[{"action":"account","op":"next"},{"action":"done","summary":"Checking"}]}')])
     assert fetched == [{"action": "account", "op": "next"}], fetched
     assert parse_actions("", [("json", '{"action":"account","op":"agenda","when":"tomorrow"}')]) == [
