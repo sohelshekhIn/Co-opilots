@@ -203,6 +203,8 @@ def markdown_html(text):
 def describe(action):
     """Plain step label for the transcript, or None for actions that aren't worth a row."""
     kind = action.get("action")
+    if action.get("label"):
+        return action["label"]
     labels = {
         "open_app": f"Opening {action.get('name', 'an app')}",
         "focus": f"Switching to {action.get('title', 'a window')}",

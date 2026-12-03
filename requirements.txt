@@ -5,3 +5,4 @@ pywebview
 pygetwindow
 pyperclip
 openpyxl
+pywinauto
